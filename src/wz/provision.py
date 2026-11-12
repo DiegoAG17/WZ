@@ -189,10 +189,32 @@ def get_ip(name: str) -> str | None:
     return None
 
 
-def _push_and_run_script(console: Console, name: str, version: str, admin_password: str) -> bool:
-    script = _render_script(version, admin_password)
+def launch_container(console: Console, image: str, name: str, static_ip: str | None = None) -> bool:
+    """Generic launch + network-up wait, reused by both environments and agents."""
+    launch_cmd = ["incus", "launch", image, name]
+    if static_ip:
+        launch_cmd += ["--device", f"eth0,ipv4.address={static_ip}"]
+        console.print(f"\n[bold]Launching container '{name}' ({image}) with static IP {static_ip}...[/bold]")
+    else:
+        console.print(f"\n[bold]Launching container '{name}' ({image})...[/bold]")
+    rc, out = _host(launch_cmd, timeout=120)
+    if rc != 0:
+        console.print(f"[red]Failed to launch container:[/red]\n{out}")
+        return False
+
+    if not _wait_for_network(console, name):
+        console.print("[red]Container never came up (network timeout).[/red]")
+        return False
+    return True
+
+
+def push_and_run_script(console: Console, name: str, script_text: str, start_message: str) -> bool:
+    """Push a script and background-run it detached inside the container (nohup),
+    so it survives independently of this CLI process and any single command's
+    timeout. Reused by both environments and agents — only the script content
+    and the printed message differ."""
     with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
-        f.write(script)
+        f.write(script_text)
         local_path = f.name
 
     rc, out = _host(["incus", "file", "push", local_path, f"{name}/root/provision.sh"])
@@ -210,12 +232,17 @@ def _push_and_run_script(console: Console, name: str, version: str, admin_passwo
         console.print(f"[red]Failed to start provisioning:[/red]\n{out}")
         return False
 
-    console.print(
-        f"[green]Provisioning started in the background.[/green] Installing Wazuh {version} "
-        f"(all-in-one) — this takes several minutes. Check progress from "
-        f"'Manage existing environments' → '{name}' → 'Check install status'."
-    )
+    console.print(f"[green]Provisioning started in the background.[/green] {start_message}")
     return True
+
+
+def _push_and_run_script(console: Console, name: str, version: str, admin_password: str) -> bool:
+    script = _render_script(version, admin_password)
+    return push_and_run_script(
+        console, name, script,
+        f"Installing Wazuh {version} (all-in-one) — this takes several minutes. Check progress from "
+        f"'Manage existing environments' → '{name}' → 'Check install status'.",
+    )
 
 
 def start_provisioning(console: Console, spec: dict) -> bool:
@@ -226,19 +253,7 @@ def start_provisioning(console: Console, spec: dict) -> bool:
     admin_password = spec["credentials"]["admin_password"]
     static_ip = (spec.get("network") or {}).get("ip")
 
-    launch_cmd = ["incus", "launch", "images:ubuntu/22.04", name]
-    if static_ip:
-        launch_cmd += ["--device", f"eth0,ipv4.address={static_ip}"]
-        console.print(f"\n[bold]Launching container '{name}' with static IP {static_ip}...[/bold]")
-    else:
-        console.print(f"\n[bold]Launching container '{name}'...[/bold]")
-    rc, out = _host(launch_cmd, timeout=120)
-    if rc != 0:
-        console.print(f"[red]Failed to launch container:[/red]\n{out}")
-        return False
-
-    if not _wait_for_network(console, name):
-        console.print("[red]Container never came up (network timeout).[/red]")
+    if not launch_container(console, "images:ubuntu/22.04", name, static_ip):
         return False
 
     return _push_and_run_script(console, name, version, admin_password)
