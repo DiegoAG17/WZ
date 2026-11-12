@@ -9,7 +9,7 @@ import yaml
 from rich.console import Console
 from rich.prompt import IntPrompt, Prompt
 
-from wz.versions import OTHER_VERSION_LABEL, WAZUH_VERSIONS
+from wz.versions import OTHER_VERSION_LABEL, load_versions, update_versions
 
 ENV_DIR = Path.home() / "Escritorio" / "wz" / "environments"
 
@@ -18,25 +18,61 @@ ENV_DIR = Path.home() / "Escritorio" / "wz" / "environments"
 class Credentials:
     admin_username: str = "admin"
     admin_password: str = "admin"
-    mode: str = "default"  # default | generated | custom
+    mode: str = "default"  # default | generated | custom | reused
 
 
-def _pick_version(console: Console) -> str:
-    console.print("\n[bold]Wazuh version?[/bold]")
-    for i, (ver, note) in enumerate(WAZUH_VERSIONS, start=1):
-        suffix = f"  [dim]({note})[/dim]" if note else ""
-        console.print(f"  [bold cyan]{i}[/bold cyan]) {ver}{suffix}")
-    other_idx = len(WAZUH_VERSIONS) + 1
-    console.print(f"  [bold cyan]{other_idx}[/bold cyan]) {OTHER_VERSION_LABEL}")
+def _list_existing_specs() -> list[Path]:
+    if not ENV_DIR.exists():
+        return []
+    return sorted(ENV_DIR.glob("*.yaml"))
+
+
+def _pick_template(console: Console) -> dict | None:
+    """Offer to reuse an existing environment's version + credentials."""
+    specs = _list_existing_specs()
+    if not specs:
+        return None
+
+    console.print("\n[bold]Base this environment on an existing one's settings?[/bold]")
+    console.print("  [bold cyan]1[/bold cyan]) No, start fresh")
+    for i, path in enumerate(specs, start=2):
+        console.print(f"  [bold cyan]{i}[/bold cyan]) {path.stem}  [dim](reuse its version + credentials)[/dim]")
 
     choice = IntPrompt.ask(
         "Select",
-        choices=[str(i) for i in range(1, other_idx + 1)],
+        choices=[str(i) for i in range(1, len(specs) + 2)],
         show_choices=False,
     )
-    if choice == other_idx:
-        return Prompt.ask("Enter the version string (e.g. a staging branch name)")
-    return WAZUH_VERSIONS[choice - 1][0]
+    if choice == 1:
+        return None
+    return yaml.safe_load(specs[choice - 2].read_text())
+
+
+def _pick_version(console: Console) -> str:
+    versions = load_versions()
+    while True:
+        console.print("\n[bold]Wazuh version?[/bold]")
+        for i, (ver, note) in enumerate(versions, start=1):
+            suffix = f"  [dim]({note})[/dim]" if note else ""
+            console.print(f"  [bold cyan]{i}[/bold cyan]) {ver}{suffix}")
+        other_idx = len(versions) + 1
+        refresh_idx = len(versions) + 2
+        console.print(f"  [bold cyan]{other_idx}[/bold cyan]) {OTHER_VERSION_LABEL}")
+        console.print(f"  [bold cyan]{refresh_idx}[/bold cyan]) Check for new Wazuh versions online")
+
+        choice = IntPrompt.ask(
+            "Select",
+            choices=[str(i) for i in range(1, refresh_idx + 1)],
+            show_choices=False,
+        )
+        if choice == refresh_idx:
+            refreshed = update_versions(console)
+            if refreshed:
+                versions = refreshed
+            continue
+        if choice == other_idx:
+            return Prompt.ask("Enter the version string (e.g. a staging branch name)")
+        return versions[choice - 1][0]
 
 
 def _pick_credentials(console: Console) -> Credentials:
@@ -57,12 +93,27 @@ def _pick_credentials(console: Console) -> Credentials:
 
 
 def create_environment_wizard(console: Console) -> Path:
+    template = _pick_template(console)
     name = Prompt.ask("\n[bold]Environment name[/bold]")
-    version = _pick_version(console)
-    creds = _pick_credentials(console)
+
+    if template:
+        version = template["version"]
+        creds = Credentials(
+            admin_username=template["credentials"]["admin_username"],
+            admin_password=template["credentials"]["admin_password"],
+            mode="reused",
+        )
+        console.print(
+            f"[dim]Reusing version {version} and credentials from '{template['name']}'.[/dim]"
+        )
+    else:
+        version = _pick_version(console)
+        creds = _pick_credentials(console)
 
     ENV_DIR.mkdir(parents=True, exist_ok=True)
     spec_path = ENV_DIR / f"{name}.yaml"
+    if spec_path.exists():
+        console.print(f"[yellow]'{name}' already has a spec — overwriting it.[/yellow]")
     spec = {
         "name": name,
         "version": version,
@@ -75,7 +126,7 @@ def create_environment_wizard(console: Console) -> Path:
     spec_path.write_text(yaml.safe_dump(spec, sort_keys=False))
 
     console.print(f"\n[green]Spec saved:[/green] {spec_path}")
-    if creds.mode == "default":
+    if creds.admin_password == "admin":
         console.print("[yellow]Using admin:admin — fine for a disposable lab, never reuse it anywhere real.[/yellow]")
     console.print("[dim]Provisioning via Incus isn't wired up yet — this saves the spec only, for now.[/dim]")
     return spec_path

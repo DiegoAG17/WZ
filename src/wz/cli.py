@@ -7,6 +7,7 @@ from rich.prompt import IntPrompt
 from wz.banner import print_banner
 from wz.environments import create_environment_wizard
 from wz.healthcheck import run_healthcheck
+from wz.versions import update_versions
 
 app = typer.Typer(
     name="wz",
@@ -23,6 +24,7 @@ MAIN_MENU = [
     ("Add agents", "agents"),
     ("Connect (shell / ssh)", "connect"),
     ("Snapshots", "snapshots"),
+    ("Check for new Wazuh versions", "check_versions"),
     ("Healthcheck", "healthcheck"),
     ("Exit", "exit"),
 ]
@@ -51,6 +53,8 @@ def _main_menu() -> None:
             run_healthcheck(console)
         elif action == "create":
             create_environment_wizard(console)
+        elif action == "check_versions":
+            update_versions(console)
         else:
             _not_implemented(action)
 
