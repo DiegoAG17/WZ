@@ -193,8 +193,10 @@ class DashboardScreen(Screen):
         padding: 1;
     }
     #logo {
+        width: 100%;
         height: auto;
         content-align: center middle;
+        text-align: center;
         margin-bottom: 1;
     }
     #menu {
@@ -214,7 +216,7 @@ class DashboardScreen(Screen):
     ]
 
     def compose(self) -> ComposeResult:
-        yield Header(show_clock=True)
+        yield Header(show_clock=True, icon="")
         with Horizontal():
             yield ResourcePanel(id="left")
             with Vertical(id="center"):
