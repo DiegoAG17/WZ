@@ -8,6 +8,7 @@ from wz.banner import print_banner
 from wz.environments import create_environment_wizard
 from wz.healthcheck import run_healthcheck
 from wz.incus_group import ensure_incus_admin_group
+from wz.manage import manage_environments_menu
 from wz.versions import update_versions
 
 app = typer.Typer(
@@ -54,6 +55,8 @@ def _main_menu() -> None:
             run_healthcheck(console)
         elif action == "create":
             create_environment_wizard(console)
+        elif action == "manage":
+            manage_environments_menu(console)
         elif action == "check_versions":
             update_versions(console)
         else:

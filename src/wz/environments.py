@@ -21,7 +21,7 @@ class Credentials:
     mode: str = "default"  # default | generated | custom | reused
 
 
-def _list_existing_specs() -> list[Path]:
+def list_existing_specs() -> list[Path]:
     if not ENV_DIR.exists():
         return []
     return sorted(ENV_DIR.glob("*.yaml"))
@@ -29,7 +29,7 @@ def _list_existing_specs() -> list[Path]:
 
 def _pick_template(console: Console) -> dict | None:
     """Offer to reuse an existing environment's version + credentials."""
-    specs = _list_existing_specs()
+    specs = list_existing_specs()
     if not specs:
         return None
 
@@ -128,5 +128,5 @@ def create_environment_wizard(console: Console) -> Path:
     console.print(f"\n[green]Spec saved:[/green] {spec_path}")
     if creds.admin_password == "admin":
         console.print("[yellow]Using admin:admin — fine for a disposable lab, never reuse it anywhere real.[/yellow]")
-    console.print("[dim]Provisioning via Incus isn't wired up yet — this saves the spec only, for now.[/dim]")
+    console.print("[dim]This only saves the spec. Provision it from 'Manage existing environments'.[/dim]")
     return spec_path

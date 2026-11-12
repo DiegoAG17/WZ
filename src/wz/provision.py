@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from rich.console import Console
+
+INSTALLER_REPO = "wazuh/wazuh-installation-assistant"
+
+# Builds and runs the official Wazuh all-in-one installer, pinned to an exact
+# patch version by fetching the matching git tag (each tag hardcodes that
+# version's package pins in its own builder.sh/install_functions).
+PROVISION_SCRIPT_TEMPLATE = """#!/bin/bash
+set -uo pipefail
+
+echo "== updating apt and installing base tools =="
+apt-get update -q || { echo WZ_FAILED:apt-update; exit 1; }
+DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl tar ca-certificates || { echo WZ_FAILED:apt-install; exit 1; }
+
+echo "== fetching wazuh-installation-assistant __TAG__ =="
+cd /root || exit 1
+curl -sL "https://github.com/__REPO__/archive/refs/tags/__TAG__.tar.gz" -o assistant.tar.gz || { echo WZ_FAILED:fetch; exit 1; }
+DIR=$(tar tzf assistant.tar.gz | head -1 | cut -d/ -f1)
+tar xzf assistant.tar.gz || { echo WZ_FAILED:extract; exit 1; }
+cd "${DIR}" || { echo WZ_FAILED:cd; exit 1; }
+
+echo "== building the installer, pinned to this exact version =="
+bash builder.sh -i || { echo WZ_FAILED:build-installer; exit 1; }
+bash builder.sh -p || { echo WZ_FAILED:build-passwords-tool; exit 1; }
+
+echo "== running the all-in-one install (indexer + manager + dashboard) =="
+bash wazuh-install.sh -a || { echo WZ_FAILED:install; exit 1; }
+
+echo "== setting the admin password you chose =="
+bash wazuh-passwords-tool.sh -u admin -p __ADMIN_PASSWORD__ || { echo WZ_FAILED:set-password; exit 1; }
+
+echo WZ_DONE
+"""
+
+
+def _render_script(version: str, admin_password: str) -> str:
+    script = PROVISION_SCRIPT_TEMPLATE
+    script = script.replace("__REPO__", INSTALLER_REPO)
+    script = script.replace("__TAG__", f"v{version}")
+    script = script.replace("__ADMIN_PASSWORD__", shlex.quote(admin_password))
+    return script
+
+
+def _host(cmd: list[str], timeout: int = 60) -> tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr)
+    except subprocess.TimeoutExpired as e:
+        return 124, str(e)
+
+
+def container_exists(name: str) -> bool:
+    rc, out = _host(["incus", "list", name, "-f", "csv", "-c", "n"])
+    return rc == 0 and name in out.split()
+
+
+def _wait_for_network(console: Console, name: str, timeout: int = 60) -> bool:
+    """Plain Incus container images (unlike the 'cloud' variants) don't ship
+    cloud-init, so we can't wait on cloud-init status — poll for real DNS/internet
+    reachability instead."""
+    console.print("[dim]Waiting for the container's network to come up...[/dim]")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rc, _ = _host(["incus", "exec", name, "--", "getent", "hosts", "github.com"], timeout=10)
+        if rc == 0:
+            return True
+        time.sleep(2)
+    return False
+
+
+def get_ip(name: str) -> str | None:
+    rc, out = _host(["incus", "list", name, "-f", "json"])
+    if rc != 0:
+        return None
+    try:
+        data = json.loads(out)
+    except Exception:
+        return None
+    for inst in data:
+        network = (inst.get("state") or {}).get("network") or {}
+        for iface, info in network.items():
+            if iface == "lo":
+                continue
+            for addr in info.get("addresses", []):
+                if addr.get("family") == "inet":
+                    return addr.get("address")
+    return None
+
+
+def start_provisioning(console: Console, spec: dict) -> bool:
+    """Launch the container and kick off the install detached in the background,
+    so it survives independently of this CLI process and any single command's timeout."""
+    name = spec["name"]
+    version = spec["version"]
+    admin_password = spec["credentials"]["admin_password"]
+
+    console.print(f"\n[bold]Launching container '{name}'...[/bold]")
+    rc, out = _host(["incus", "launch", "images:ubuntu/22.04", name], timeout=120)
+    if rc != 0:
+        console.print(f"[red]Failed to launch container:[/red]\n{out}")
+        return False
+
+    if not _wait_for_network(console, name):
+        console.print("[red]Container never came up (network timeout).[/red]")
+        return False
+
+    script = _render_script(version, admin_password)
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
+        f.write(script)
+        local_path = f.name
+
+    rc, out = _host(["incus", "file", "push", local_path, f"{name}/root/provision.sh"])
+    Path(local_path).unlink(missing_ok=True)
+    if rc != 0:
+        console.print(f"[red]Failed to push the provisioning script:[/red]\n{out}")
+        return False
+
+    rc, out = _host([
+        "incus", "exec", name, "--",
+        "bash", "-c",
+        "chmod +x /root/provision.sh && nohup bash /root/provision.sh > /root/provision.log 2>&1 & echo launched",
+    ])
+    if rc != 0:
+        console.print(f"[red]Failed to start provisioning:[/red]\n{out}")
+        return False
+
+    console.print(
+        f"[green]Provisioning started in the background.[/green] Installing Wazuh {version} "
+        f"(all-in-one) — this takes several minutes. Check progress from "
+        f"'Manage existing environments' → '{name}' → 'Check install status'."
+    )
+    return True
+
+
+def provisioning_status(name: str) -> str:
+    """Returns 'running' | 'done' | 'failed:<step>' | 'unknown'."""
+    rc, out = _host(["incus", "exec", name, "--", "tail", "-n", "30", "/root/provision.log"])
+    if rc != 0:
+        return "unknown"
+    if "WZ_DONE" in out:
+        return "done"
+    m = re.search(r"WZ_FAILED:(\S+)", out)
+    if m:
+        return f"failed:{m.group(1)}"
+    return "running"
+
+
+def tail_provision_log(name: str, lines: int = 20) -> str:
+    rc, out = _host(["incus", "exec", name, "--", "tail", "-n", str(lines), "/root/provision.log"])
+    return out if rc == 0 else "(log not available yet)"
