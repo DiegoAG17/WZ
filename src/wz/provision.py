@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import shlex
@@ -11,6 +12,7 @@ from pathlib import Path
 from rich.console import Console
 
 INSTALLER_REPO = "wazuh/wazuh-installation-assistant"
+BRIDGE_NAME = "incusbr0"
 
 # Builds and runs the official Wazuh all-in-one installer, pinned to an exact
 # patch version by fetching the matching git tag (each tag hardcodes that
@@ -66,6 +68,26 @@ def _host(cmd: list[str], timeout: int = 60) -> tuple[int, str]:
         return p.returncode, (p.stdout + p.stderr)
     except subprocess.TimeoutExpired as e:
         return 124, str(e)
+
+
+def get_bridge_network() -> ipaddress.IPv4Interface | None:
+    """The bridge's own address/subnet, e.g. 10.154.221.1/24 — .ip is the
+    gateway (never assignable to a container), .network is the full subnet."""
+    rc, out = _host(["incus", "network", "get", BRIDGE_NAME, "ipv4.address"])
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        return ipaddress.ip_interface(out.strip())
+    except ValueError:
+        return None
+
+
+def hostname_resolution_configured() -> bool:
+    """Whether the host is set up to resolve container names (e.g. 'wazuh')
+    via incusbr0's own dnsmasq — a one-time host-level DNS setup, independent
+    of any single environment."""
+    rc, out = _host(["resolvectl", "domain", BRIDGE_NAME])
+    return rc == 0 and "~incus" in out
 
 
 def container_exists(name: str) -> bool:
@@ -171,9 +193,15 @@ def start_provisioning(console: Console, spec: dict) -> bool:
     name = spec["name"]
     version = spec["version"]
     admin_password = spec["credentials"]["admin_password"]
+    static_ip = (spec.get("network") or {}).get("ip")
 
-    console.print(f"\n[bold]Launching container '{name}'...[/bold]")
-    rc, out = _host(["incus", "launch", "images:ubuntu/22.04", name], timeout=120)
+    launch_cmd = ["incus", "launch", "images:ubuntu/22.04", name]
+    if static_ip:
+        launch_cmd += ["--device", f"eth0,ipv4.address={static_ip}"]
+        console.print(f"\n[bold]Launching container '{name}' with static IP {static_ip}...[/bold]")
+    else:
+        console.print(f"\n[bold]Launching container '{name}'...[/bold]")
+    rc, out = _host(launch_cmd, timeout=120)
     if rc != 0:
         console.print(f"[red]Failed to launch container:[/red]\n{out}")
         return False

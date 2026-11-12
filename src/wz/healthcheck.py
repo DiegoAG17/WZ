@@ -148,6 +148,23 @@ def check_firewalld_bridge() -> Check:
     )
 
 
+def check_hostname_resolution() -> Check:
+    """Optional: lets you reach environments by name (e.g. 'wazuh') instead of
+    IP. Incus already registers each container's hostname in its own dnsmasq —
+    this just points the host's resolver at it. One-time, host-wide."""
+    rc, out = _run(["resolvectl", "domain", "incusbr0"])
+    if rc == 0 and "~incus" in out:
+        return Check("hostname resolution (incusbr0)", True, "enabled — try https://<env-name>.incus")
+    return Check(
+        "hostname resolution (incusbr0)", False,
+        "not set up — environments are only reachable by IP for now",
+        fix=(
+            "resolvectl dns incusbr0 $(incus network get incusbr0 ipv4.address | cut -d/ -f1) "
+            "&& resolvectl domain incusbr0 '~incus'"
+        ),
+    )
+
+
 ALL_CHECKS = [
     check_incus_installed,
     check_incus_service,
@@ -157,6 +174,7 @@ ALL_CHECKS = [
     check_btrfs_compression,
     check_vm_max_map_count,
     check_firewalld_bridge,
+    check_hostname_resolution,
 ]
 
 

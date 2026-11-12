@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 import secrets
 import string
@@ -11,6 +12,7 @@ import yaml
 from rich.console import Console
 from rich.prompt import IntPrompt, Prompt
 
+from wz.provision import get_bridge_network
 from wz.versions import OTHER_VERSION_LABEL, load_versions, update_versions
 
 ENV_DIR = Path.home() / "Escritorio" / "wz" / "environments"
@@ -137,6 +139,35 @@ def _pick_credentials(console: Console) -> Credentials:
     return Credentials(admin_username="admin", admin_password=password, mode="custom")
 
 
+def _pick_network(console: Console) -> dict:
+    iface = get_bridge_network()
+    subnet = iface.network if iface else None
+    gateway = iface.ip if iface else None
+
+    console.print("\n[bold]Networking?[/bold]")
+    console.print("  [bold cyan]1[/bold cyan]) Automatic (DHCP) — IP may change if the container restarts")
+    console.print("  [bold cyan]2[/bold cyan]) Static IP — reserve a fixed address")
+    choice = IntPrompt.ask("Select", choices=["1", "2"], show_choices=False)
+    if choice == 1:
+        return {"mode": "dhcp"}
+
+    hint = f" (within {subnet}, not {gateway})" if subnet else ""
+    while True:
+        raw = Prompt.ask(f"IP address{hint}")
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            console.print(f"[red]'{raw}' isn't a valid IP address.[/red]")
+            continue
+        if subnet and ip not in subnet:
+            console.print(f"[red]{ip} isn't inside the Incus bridge subnet {subnet}.[/red]")
+            continue
+        if gateway and ip == gateway:
+            console.print(f"[red]{ip} is the bridge's own gateway address — pick another.[/red]")
+            continue
+        return {"mode": "static", "ip": str(ip)}
+
+
 def create_environment_wizard(console: Console) -> Path:
     template = _pick_template(console)
     name = Prompt.ask("\n[bold]Environment name[/bold]")
@@ -155,6 +186,10 @@ def create_environment_wizard(console: Console) -> Path:
         version = _pick_version(console)
         creds = _pick_credentials(console)
 
+    # Always asked fresh, even when reusing a template's version/credentials —
+    # two environments can't share the same static IP.
+    network = _pick_network(console)
+
     ENV_DIR.mkdir(parents=True, exist_ok=True)
     spec_path = ENV_DIR / f"{name}.yaml"
     if spec_path.exists():
@@ -166,6 +201,7 @@ def create_environment_wizard(console: Console) -> Path:
             "admin_username": creds.admin_username,
             "admin_password": creds.admin_password,
         },
+        "network": network,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     spec_path.write_text(yaml.safe_dump(spec, sort_keys=False))
