@@ -19,9 +19,6 @@ ENV_DIR = Path.home() / "Escritorio" / "wz" / "environments"
 # passwords_checkPassword): 8-64 chars, at least one upper, one lower, one digit, and one
 # symbol from this exact set. "admin" can never satisfy it — there's no bypass flag.
 WAZUH_PASSWORD_SYMBOLS = ".*+?-"
-# Simplest fixed password that satisfies the policy — stands in for the "admin:admin" the
-# user actually wants but Wazuh's own tooling rejects outright.
-DEFAULT_PASSWORD = "Admin123."
 
 
 def is_valid_wazuh_password(pw: str) -> bool:
@@ -51,8 +48,10 @@ def _generate_valid_password(length: int = 20) -> str:
 @dataclass
 class Credentials:
     admin_username: str = "admin"
-    admin_password: str = DEFAULT_PASSWORD
-    mode: str = "default"  # default | generated | custom | reused
+    # None means: don't override anything — keep whatever password the Wazuh
+    # installer generates on its own. Filled in after provisioning finishes.
+    admin_password: str | None = None
+    mode: str = "installer"  # installer | generated | custom | reused
 
 
 def list_existing_specs() -> list[Path]:
@@ -111,18 +110,18 @@ def _pick_version(console: Console) -> str:
 
 def _pick_credentials(console: Console) -> Credentials:
     console.print("\n[bold]Admin credentials?[/bold]")
-    console.print(f"  [bold cyan]1[/bold cyan]) Default (admin / {DEFAULT_PASSWORD}) — fast, fine for a disposable lab")
-    console.print("  [bold cyan]2[/bold cyan]) Generate a random secure password")
+    console.print("  [bold cyan]1[/bold cyan]) Default — keep the password the Wazuh installer generates")
+    console.print("  [bold cyan]2[/bold cyan]) Generate a random secure password (set explicitly)")
     console.print("  [bold cyan]3[/bold cyan]) Enter a custom password")
     console.print(
-        "     [dim]Wazuh requires 8-64 chars with upper+lower+digit+symbol "
-        f"({WAZUH_PASSWORD_SYMBOLS}) — 'admin:admin' isn't possible, Wazuh's own "
-        "tooling rejects it.[/dim]"
+        "     [dim]If you set your own (2 or 3), Wazuh requires 8-64 chars with "
+        f"upper+lower+digit+symbol ({WAZUH_PASSWORD_SYMBOLS}) — 'admin:admin' isn't "
+        "possible, Wazuh's own tooling rejects it outright.[/dim]"
     )
 
     choice = IntPrompt.ask("Select", choices=["1", "2", "3"], show_choices=False)
     if choice == 1:
-        return Credentials(admin_username="admin", admin_password=DEFAULT_PASSWORD, mode="default")
+        return Credentials(admin_username="admin", admin_password=None, mode="installer")
     if choice == 2:
         password = _generate_valid_password()
         console.print(f"  [dim]Generated password: {password}[/dim]")
@@ -172,10 +171,10 @@ def create_environment_wizard(console: Console) -> Path:
     spec_path.write_text(yaml.safe_dump(spec, sort_keys=False))
 
     console.print(f"\n[green]Spec saved:[/green] {spec_path}")
-    if creds.admin_password == DEFAULT_PASSWORD:
+    if creds.mode == "installer":
         console.print(
-            f"[yellow]Using the default password ({DEFAULT_PASSWORD}) — fine for a disposable lab, "
-            "never reuse it anywhere real.[/yellow]"
+            "[dim]Keeping the installer's own generated password — you'll see it once "
+            "provisioning finishes.[/dim]"
         )
     console.print("[dim]This only saves the spec. Provision it from 'Manage existing environments'.[/dim]")
     return spec_path

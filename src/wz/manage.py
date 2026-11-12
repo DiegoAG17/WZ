@@ -10,6 +10,7 @@ from wz.environments import list_existing_specs
 from wz.provision import (
     container_exists,
     container_state,
+    extract_installer_password,
     follow_provision_log,
     get_ip,
     provisioning_status,
@@ -87,7 +88,14 @@ def manage_environments_menu(console: Console) -> None:
             ip = get_ip(name)
             ip_note = f"  (IP: {ip})" if ip else ""
             if status == "done" and ip:
-                console.print(f"[green]Installed[/green] — dashboard: https://{ip}/  (admin / your chosen password)")
+                password = spec["credentials"].get("admin_password")
+                if not password:
+                    password = extract_installer_password(name)
+                    if password:
+                        spec["credentials"]["admin_password"] = password
+                        path.write_text(yaml.safe_dump(spec, sort_keys=False))
+                password_note = password or "(couldn't read it — check: incus exec " + name + " -- grep -A1 'User: admin' /root/provision.log)"
+                console.print(f"[green]Installed[/green] — dashboard: https://{ip}/  (admin / {password_note})")
             elif status == "installing":
                 console.print(f"[yellow]Still installing...[/yellow]{ip_note}")
             elif status.startswith("failed"):

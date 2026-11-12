@@ -35,19 +35,28 @@ bash builder.sh -p || { echo WZ_FAILED:build-passwords-tool; exit 1; }
 
 echo "== running the all-in-one install (indexer + manager + dashboard) =="
 bash wazuh-install.sh -a || { echo WZ_FAILED:install; exit 1; }
-
-echo "== setting the admin password you chose =="
-bash wazuh-passwords-tool.sh -u admin -p __ADMIN_PASSWORD__ || { echo WZ_FAILED:set-password; exit 1; }
-
+__PASSWORD_BLOCK__
 echo WZ_DONE
 """
 
+PASSWORD_BLOCK_TEMPLATE = """
+echo "== setting the admin password you chose =="
+bash wazuh-passwords-tool.sh -u admin -p __ADMIN_PASSWORD__ || { echo WZ_FAILED:set-password; exit 1; }
 
-def _render_script(version: str, admin_password: str) -> str:
+echo "== restarting services to apply the new password =="
+systemctl restart wazuh-manager filebeat wazuh-dashboard || { echo WZ_FAILED:restart-services; exit 1; }
+"""
+
+
+def _render_script(version: str, admin_password: str | None) -> str:
     script = PROVISION_SCRIPT_TEMPLATE
     script = script.replace("__REPO__", INSTALLER_REPO)
     script = script.replace("__TAG__", f"v{version}")
-    script = script.replace("__ADMIN_PASSWORD__", shlex.quote(admin_password))
+    if admin_password:
+        block = PASSWORD_BLOCK_TEMPLATE.replace("__ADMIN_PASSWORD__", shlex.quote(admin_password))
+    else:
+        block = ""
+    script = script.replace("__PASSWORD_BLOCK__", block)
     return script
 
 
@@ -95,6 +104,17 @@ def _wait_for_network(console: Console, name: str, timeout: int = 60) -> bool:
             return True
         time.sleep(2)
     return False
+
+
+def extract_installer_password(name: str) -> str | None:
+    """Wazuh's own installer prints its auto-generated admin password once, in its
+    final summary block ('User: admin\\n    Password: <value>'). Only present when
+    we didn't override it ourselves — used to surface it back to the user."""
+    rc, out = _host(["incus", "exec", name, "--", "cat", "/root/provision.log"])
+    if rc != 0:
+        return None
+    m = re.search(r"Password:\s*(\S+)", out)
+    return m.group(1) if m else None
 
 
 def get_ip(name: str) -> str | None:
