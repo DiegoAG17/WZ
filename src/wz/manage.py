@@ -112,7 +112,9 @@ def manage_environments_menu(console: Console) -> None:
             follow_provision_log(name)
             console.print("\n[dim]Stopped following.[/dim]")
         elif key == "shell":
-            console.print(f"[dim]Run this yourself:[/dim] incus exec {name} -- bash")
+            console.print(f"\n[dim]Opening a shell in '{name}' — type 'exit' or Ctrl+D to return.[/dim]\n")
+            subprocess.run(["incus", "exec", name, "--", "bash"])
+            console.print("\n[dim]Back in wz.[/dim]")
         elif key == "stop":
             if provisioning_status(name) == "installing":
                 if not Confirm.ask(
