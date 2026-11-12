@@ -10,12 +10,13 @@ from wz.environments import list_existing_specs
 from wz.provision import (
     container_exists,
     container_state,
+    follow_provision_log,
     get_ip,
     provisioning_status,
+    retry_provisioning,
     start_container,
     start_provisioning,
     stop_container,
-    tail_provision_log,
 )
 
 
@@ -58,10 +59,14 @@ def manage_environments_menu(console: Console) -> None:
         state = container_state(name)
         running = state == "RUNNING"
 
+        last_status = provisioning_status(name) if running else "unknown"
+
         options: list[tuple[str, str]] = []
         if running:
             options.append(("Check install status", "status"))
-            options.append(("View install log", "log"))
+            options.append(("View install log (live, Ctrl+C to stop)", "log"))
+            if last_status.startswith("failed"):
+                options.append(("Retry install", "retry"))
             options.append(("Shell in", "shell"))
             options.append(("Stop", "stop"))
         else:
@@ -78,7 +83,7 @@ def manage_environments_menu(console: Console) -> None:
         _, key = options[action - 1]
 
         if key == "status":
-            status = provisioning_status(name)
+            status = last_status
             ip = get_ip(name)
             ip_note = f"  (IP: {ip})" if ip else ""
             if status == "done" and ip:
@@ -92,10 +97,12 @@ def manage_environments_menu(console: Console) -> None:
                 )
             else:
                 console.print(f"[yellow]{status}[/yellow]{ip_note}")
+        elif key == "retry":
+            retry_provisioning(console, spec)
         elif key == "log":
-            log = tail_provision_log(name, lines=60)
-            console.print(f"\n[bold]Last 60 lines of /root/provision.log on '{name}':[/bold]")
-            console.print(log or "[dim](empty — provisioning may not have started yet)[/dim]")
+            console.print(f"\n[dim]Following /root/provision.log on '{name}' — Ctrl+C to stop.[/dim]\n")
+            follow_provision_log(name)
+            console.print("\n[dim]Stopped following.[/dim]")
         elif key == "shell":
             console.print(f"[dim]Run this yourself:[/dim] incus exec {name} -- bash")
         elif key == "stop":

@@ -116,23 +116,7 @@ def get_ip(name: str) -> str | None:
     return None
 
 
-def start_provisioning(console: Console, spec: dict) -> bool:
-    """Launch the container and kick off the install detached in the background,
-    so it survives independently of this CLI process and any single command's timeout."""
-    name = spec["name"]
-    version = spec["version"]
-    admin_password = spec["credentials"]["admin_password"]
-
-    console.print(f"\n[bold]Launching container '{name}'...[/bold]")
-    rc, out = _host(["incus", "launch", "images:ubuntu/22.04", name], timeout=120)
-    if rc != 0:
-        console.print(f"[red]Failed to launch container:[/red]\n{out}")
-        return False
-
-    if not _wait_for_network(console, name):
-        console.print("[red]Container never came up (network timeout).[/red]")
-        return False
-
+def _push_and_run_script(console: Console, name: str, version: str, admin_password: str) -> bool:
     script = _render_script(version, admin_password)
     with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as f:
         f.write(script)
@@ -161,6 +145,37 @@ def start_provisioning(console: Console, spec: dict) -> bool:
     return True
 
 
+def start_provisioning(console: Console, spec: dict) -> bool:
+    """Launch a fresh container and kick off the install detached in the background,
+    so it survives independently of this CLI process and any single command's timeout."""
+    name = spec["name"]
+    version = spec["version"]
+    admin_password = spec["credentials"]["admin_password"]
+
+    console.print(f"\n[bold]Launching container '{name}'...[/bold]")
+    rc, out = _host(["incus", "launch", "images:ubuntu/22.04", name], timeout=120)
+    if rc != 0:
+        console.print(f"[red]Failed to launch container:[/red]\n{out}")
+        return False
+
+    if not _wait_for_network(console, name):
+        console.print("[red]Container never came up (network timeout).[/red]")
+        return False
+
+    return _push_and_run_script(console, name, version, admin_password)
+
+
+def retry_provisioning(console: Console, spec: dict) -> bool:
+    """Re-run the install on a container that already exists and is running
+    (e.g. after a failed attempt, once whatever blocked it — usually host
+    networking — has been fixed). Skips launch and the network-up wait."""
+    name = spec["name"]
+    version = spec["version"]
+    admin_password = spec["credentials"]["admin_password"]
+    console.print(f"\n[bold]Retrying install on '{name}'...[/bold]")
+    return _push_and_run_script(console, name, version, admin_password)
+
+
 def provisioning_status(name: str) -> str:
     """Returns 'installing' | 'done' | 'failed:<step>' | 'unknown'.
 
@@ -181,3 +196,16 @@ def provisioning_status(name: str) -> str:
 def tail_provision_log(name: str, lines: int = 20) -> str:
     rc, out = _host(["incus", "exec", name, "--", "tail", "-n", str(lines), "/root/provision.log"])
     return out if rc == 0 else "(log not available yet)"
+
+
+def follow_provision_log(name: str) -> None:
+    """Stream the log live (like tail -f) until the user interrupts with Ctrl+C."""
+    proc = subprocess.Popen(["incus", "exec", name, "--", "tail", "-n", "20", "-f", "/root/provision.log"])
+    try:
+        proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
