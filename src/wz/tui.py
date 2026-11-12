@@ -267,6 +267,7 @@ class DashboardScreen(Screen):
         height: auto;
         text-align: center;
         margin-bottom: 1;
+        padding-right: 2;
     }
     #menu {
         height: auto;
