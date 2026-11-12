@@ -82,6 +82,26 @@ def get_bridge_network() -> ipaddress.IPv4Interface | None:
         return None
 
 
+def check_container_connectivity(timeout: int = 4) -> str:
+    """'ok' | 'blocked' | 'unknown' (no running container exists to test
+    through right now). Tests through an existing running container rather
+    than the host itself, since the host always has internet — the whole
+    point is whether the Incus bridge's NAT/forwarding path works, which is
+    exactly what broke repeatedly during setup (firewalld policy, Docker's
+    iptables state, etc.)."""
+    rc, out = _host(["incus", "list", "-f", "csv", "-c", "ns"])
+    if rc != 0:
+        return "unknown"
+    running = [line.split(",")[0] for line in out.strip().splitlines() if line.endswith(",RUNNING")]
+    if not running:
+        return "unknown"
+    rc, _ = _host(
+        ["incus", "exec", running[0], "--", "curl", "-s", "-o", "/dev/null", "--max-time", str(timeout), "https://github.com"],
+        timeout=timeout + 3,
+    )
+    return "ok" if rc == 0 else "blocked"
+
+
 def hostname_resolution_configured() -> bool:
     """Whether the host is set up to resolve container names (e.g. 'wazuh')
     via incusbr0's own dnsmasq — a one-time host-level DNS setup, independent

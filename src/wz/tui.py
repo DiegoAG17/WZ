@@ -3,14 +3,16 @@ from __future__ import annotations
 import shutil
 import subprocess
 from collections import deque
+from datetime import datetime
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
-from textual.widgets import Footer, Header, OptionList, Sparkline, Static
+from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
 
 from wz.environments import list_existing_specs
 from wz.provision import (
+    check_container_connectivity,
     container_exists,
     container_state,
     get_container_memory_gb,
@@ -88,6 +90,13 @@ def render_bar(fraction: float, width: int = 18) -> str:
     return f"[{color}]{bar}[/{color}]"
 
 
+NET_STATUS_LABEL = {
+    "ok": "[green]ok[/green]",
+    "blocked": "[red]blocked[/red]",
+    "unknown": "[dim]unknown (no running env to test through)[/dim]",
+}
+
+
 class ResourcePanel(Vertical):
     """Host RAM + disk — the btop-style 'host' corner panel."""
 
@@ -96,6 +105,7 @@ class ResourcePanel(Vertical):
         self.border_title = "1 host"
         self._ram_history: deque[float] = deque([0.0] * 40, maxlen=40)
         self._incus_version = "?"
+        self._net_status = "unknown"
 
     def compose(self) -> ComposeResult:
         yield Static(id="host_text")
@@ -105,6 +115,12 @@ class ResourcePanel(Vertical):
     def on_mount(self) -> None:
         self._incus_version = get_incus_version()
         self.set_interval(2.0, self.refresh_stats)
+        self.set_interval(10.0, self.refresh_connectivity)
+        self.refresh_stats()
+        self.refresh_connectivity()
+
+    def refresh_connectivity(self) -> None:
+        self._net_status = check_container_connectivity()
         self.refresh_stats()
 
     def refresh_stats(self) -> None:
@@ -122,7 +138,8 @@ class ResourcePanel(Vertical):
             f"[bold cyan]Disk[/bold cyan] {render_bar(disk_fraction)} {disk_fraction * 100:3.0f}%\n"
             f"      {disk.used / (1024 ** 3):.0f} / {disk.total / (1024 ** 3):.0f} GB\n\n"
             f"[dim]uptime[/dim]  {format_uptime(read_uptime_seconds())}\n"
-            f"[dim]incus[/dim]   {self._incus_version}"
+            f"[dim]incus[/dim]   {self._incus_version}\n"
+            f"[dim]net  [/dim]   {NET_STATUS_LABEL.get(self._net_status, self._net_status)}"
         )
         self.query_one("#host_text", Static).update(text)
         self.query_one("#ram_spark", Sparkline).data = list(self._ram_history)
@@ -142,6 +159,20 @@ class EnvironmentsPanel(Static):
     def refresh_envs(self) -> None:
         specs = list_existing_specs()
         lines = []
+
+        total_kb, _ = read_meminfo()
+        env_total_gb = 0.0
+        for path in specs:
+            if container_exists(path.stem) and container_state(path.stem) == "RUNNING":
+                mem = get_container_memory_gb(path.stem)
+                if mem is not None:
+                    env_total_gb += mem
+        host_total_gb = total_kb / 1024 / 1024 if total_kb else 0
+        pct = (env_total_gb / host_total_gb * 100) if host_total_gb else 0
+        lines.append(f"[bold]Wazuh total:[/bold] {env_total_gb:.1f} GB RAM ({pct:.0f}% of host)")
+        lines.append("[dim](disk breakdown needs btrfs quotas — not enabled)[/dim]")
+        lines.append("")
+
         if not specs:
             lines.append("[dim](none yet)[/dim]")
         for path in specs:
@@ -164,6 +195,27 @@ class EnvironmentsPanel(Static):
         self.update("\n".join(lines))
 
 
+class ActivityFeed(RichLog):
+    """A running log of what wz has actually done, fed by WzApp.log_activity().
+    Polls the app-level log list rather than being written to directly, so it
+    stays correct even while it's in the background (a sub-screen pushed on
+    top) when an action logs something."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(markup=True, **kwargs)
+        self.border_title = "activity"
+        self._shown = 0
+
+    def on_mount(self) -> None:
+        self.set_interval(1.0, self.catch_up)
+
+    def catch_up(self) -> None:
+        log = self.app.activity_log
+        for ts, message in log[self._shown:]:
+            self.write(f"[dim]{ts}[/dim]  {message}")
+        self._shown = len(log)
+
+
 class DashboardScreen(Screen):
     """The home screen. Its BINDINGS (number-key shortcuts) are naturally
     scoped to when this screen is actually active — unlike putting them on
@@ -172,8 +224,10 @@ class DashboardScreen(Screen):
 
     CSS = """
     DashboardScreen {
-        layout: horizontal;
         align: left top;
+    }
+    #top_row {
+        height: auto;
     }
     #left {
         width: 1fr;
@@ -209,6 +263,11 @@ class DashboardScreen(Screen):
         border: round magenta;
         padding: 1;
     }
+    #activity {
+        height: 1fr;
+        border: round green;
+        padding: 0 1;
+    }
     """
 
     BINDINGS = [
@@ -217,12 +276,13 @@ class DashboardScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True, icon="")
-        with Horizontal():
+        with Horizontal(id="top_row"):
             yield ResourcePanel(id="left")
             with Vertical(id="center"):
                 yield Static(LOGO, id="logo")
                 yield OptionList(*(label for label, _ in MENU_ITEMS), id="menu")
             yield EnvironmentsPanel(id="right")
+        yield ActivityFeed(id="activity")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -257,8 +317,12 @@ class WzApp(App):
     SUB_TITLE = "Wazuh lab environments on Incus"
 
     def on_mount(self) -> None:
+        self.activity_log: list[tuple[str, str]] = []
         self.theme = "nord"
         self.push_screen(DashboardScreen())
+
+    def log_activity(self, message: str) -> None:
+        self.activity_log.append((datetime.now().strftime("%H:%M:%S"), message))
 
 
 def run() -> None:

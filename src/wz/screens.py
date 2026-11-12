@@ -134,8 +134,10 @@ class HealthcheckScreen(Screen):
                 lines.append(f"[dim]# {r.name}[/dim]")
                 lines.append(r.fix)
             fixes_widget.update("\n".join(lines))
+            self.app.log_activity(f"Healthcheck: {len(fixes)} failed")
         else:
             fixes_widget.update("[bold green]All checks passed.[/bold green]")
+            self.app.log_activity("Healthcheck: all ok")
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +354,7 @@ class CreateEnvironmentScreen(Screen):
         }
         spec_path.write_text(yaml.safe_dump(spec, sort_keys=False))
         status.update(f"[green]Spec saved: {spec_path}[/green]  —  provision it from 'Manage existing environments'.")
+        self.app.log_activity(f"Created spec for '{name}'")
 
 
 # ---------------------------------------------------------------------------
@@ -493,16 +496,19 @@ class EnvironmentDetailScreen(Screen):
 
         elif action == "retry":
             status.update("[dim]Retrying install...[/dim]")
+            self.app.log_activity(f"Retrying install on '{self.env_name}'")
             retry_provisioning(_DummyConsole(status), self.spec)
 
         elif action == "provision":
             status.update("[dim]Launching...[/dim]")
+            self.app.log_activity(f"Provisioning '{self.env_name}'")
             start_provisioning(_DummyConsole(status), self.spec)
             self.refresh_actions()
 
         elif action == "start":
             ok, out = start_container(self.env_name)
             status.update("[green]Started.[/green]" if ok else f"[red]Failed:[/red] {out}")
+            self.app.log_activity(f"Started '{self.env_name}'" if ok else f"Failed to start '{self.env_name}'")
             self.refresh_actions()
 
         elif action == "stop":
@@ -511,6 +517,7 @@ class EnvironmentDetailScreen(Screen):
                     return
                 ok, out = stop_container(self.env_name)
                 status.update("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                self.app.log_activity(f"Stopped '{self.env_name}'" if ok else f"Failed to stop '{self.env_name}'")
                 self.refresh_actions()
 
             if provisioning_status(self.env_name) == "installing":
@@ -524,6 +531,7 @@ class EnvironmentDetailScreen(Screen):
             def do_delete(confirmed: bool) -> None:
                 if confirmed:
                     self.path.unlink()
+                    self.app.log_activity(f"Deleted spec for '{self.env_name}'")
                     self.app.pop_screen()
 
             self.app.push_screen(ConfirmScreen(f"Delete the spec for '{self.env_name}'?"), do_delete)
@@ -535,6 +543,7 @@ class EnvironmentDetailScreen(Screen):
                 p = subprocess.run(["incus", "delete", self.env_name, "--force"], capture_output=True, text=True)
                 if p.returncode == 0:
                     status.update(f"[green]Destroyed '{self.env_name}'.[/green]")
+                    self.app.log_activity(f"Destroyed '{self.env_name}'")
                     self.refresh_actions()
                 else:
                     status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
