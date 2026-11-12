@@ -5,7 +5,8 @@ from rich.console import Console
 from rich.prompt import IntPrompt
 
 from wz.banner import print_banner
-from wz.doctor import run_doctor
+from wz.environments import create_environment_wizard
+from wz.healthcheck import run_healthcheck
 
 app = typer.Typer(
     name="wz",
@@ -22,7 +23,7 @@ MAIN_MENU = [
     ("Add agents", "agents"),
     ("Connect (shell / ssh)", "connect"),
     ("Snapshots", "snapshots"),
-    ("Doctor", "doctor"),
+    ("Healthcheck", "healthcheck"),
     ("Exit", "exit"),
 ]
 
@@ -46,8 +47,10 @@ def _main_menu() -> None:
         if action == "exit":
             console.print("[dim]Bye.[/dim]")
             raise typer.Exit()
-        elif action == "doctor":
-            run_doctor(console)
+        elif action == "healthcheck":
+            run_healthcheck(console)
+        elif action == "create":
+            create_environment_wizard(console)
         else:
             _not_implemented(action)
 
@@ -61,9 +64,9 @@ def main(ctx: typer.Context) -> None:
 
 
 @app.command()
-def doctor() -> None:
+def healthcheck() -> None:
     """Check the host is ready for Incus-based Wazuh labs."""
-    run_doctor(console)
+    run_healthcheck(console)
 
 
 if __name__ == "__main__":

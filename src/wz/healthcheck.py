@@ -165,11 +165,11 @@ ALL_CHECKS = [
 ]
 
 
-def run_doctor(console: Console | None = None) -> list[Check]:
+def run_healthcheck(console: Console | None = None) -> list[Check]:
     console = console or Console()
     results = [c() for c in ALL_CHECKS]
 
-    table = Table(title="wz doctor", show_lines=False)
+    table = Table(title="wz healthcheck", show_lines=False)
     table.add_column("Check", style="bold")
     table.add_column("Status")
     table.add_column("Detail")
