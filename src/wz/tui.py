@@ -8,6 +8,7 @@ from datetime import datetime
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
+from textual.theme import Theme
 from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
 
 from wz.environments import list_existing_specs
@@ -31,13 +32,28 @@ MENU_ITEMS = [
     ("Quit", "quit"),
 ]
 
-LOGO = r"""[bold cyan] ██╗    ██╗███████╗
+LOGO = r"""[bold #00ff41] ██╗    ██╗███████╗
  ██║    ██║╚══███╔╝
  ██║ █╗ ██║  ███╔╝
  ██║███╗██║ ███╔╝
  ╚███╔███╔╝███████╗
-  ╚══╝╚══╝ ╚══════╝[/bold cyan]
+  ╚══╝╚══╝ ╚══════╝[/bold #00ff41]
 [dim]Wazuh lab environments on Incus — lightweight, fast, disposable.[/dim]"""
+
+HACKER_THEME = Theme(
+    name="hacker",
+    primary="#00ff41",
+    secondary="#00cc33",
+    accent="#39ff14",
+    warning="#ffbf00",
+    error="#ff3333",
+    success="#00ff41",
+    foreground="#00ff41",
+    background="#000000",
+    surface="#001a00",
+    panel="#002200",
+    dark=True,
+)
 
 
 def read_meminfo() -> tuple[int, int]:
@@ -233,7 +249,7 @@ class DashboardScreen(Screen):
         width: 1fr;
         min-width: 28;
         height: auto;
-        border: round cyan;
+        border: round $primary;
         padding: 1;
     }
     #left Static, #left Sparkline {
@@ -249,7 +265,6 @@ class DashboardScreen(Screen):
     #logo {
         width: 100%;
         height: auto;
-        content-align: center middle;
         text-align: center;
         margin-bottom: 1;
     }
@@ -260,12 +275,12 @@ class DashboardScreen(Screen):
         width: 1fr;
         min-width: 28;
         height: auto;
-        border: round magenta;
+        border: round $primary;
         padding: 1;
     }
     #activity {
         height: 1fr;
-        border: round green;
+        border: round $primary;
         padding: 0 1;
     }
     """
@@ -318,7 +333,8 @@ class WzApp(App):
 
     def on_mount(self) -> None:
         self.activity_log: list[tuple[str, str]] = []
-        self.theme = "nord"
+        self.register_theme(HACKER_THEME)
+        self.theme = "hacker"
         self.push_screen(DashboardScreen())
 
     def log_activity(self, message: str) -> None:
