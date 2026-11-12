@@ -467,6 +467,15 @@ class EnvironmentDetailScreen(Screen):
     def on_mount(self) -> None:
         self.refresh_actions()
 
+    def _resolve_password(self) -> str | None:
+        password = self.spec["credentials"].get("admin_password")
+        if not password:
+            password = extract_installer_password(self.env_name)
+            if password:
+                self.spec["credentials"]["admin_password"] = password
+                self.path.write_text(yaml.safe_dump(self.spec, sort_keys=False))
+        return password
+
     def refresh_actions(self) -> None:
         exists = container_exists(self.env_name)
         state = container_state(self.env_name) if exists else "SPEC ONLY"
@@ -475,6 +484,7 @@ class EnvironmentDetailScreen(Screen):
         self._actions: list[tuple[str, str]] = []
         if exists and state == "RUNNING":
             self._actions.append(("Check install status", "status"))
+            self._actions.append(("Copy admin password to clipboard", "copy_password"))
             self._actions.append(("View install log (live, Ctrl+C to stop)", "log"))
             if provisioning_status(self.env_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
@@ -506,12 +516,7 @@ class EnvironmentDetailScreen(Screen):
             ip = get_ip(self.env_name)
             ip_note = f"  (IP: {ip})" if ip else ""
             if result == "done" and ip:
-                password = self.spec["credentials"].get("admin_password")
-                if not password:
-                    password = extract_installer_password(self.env_name)
-                    if password:
-                        self.spec["credentials"]["admin_password"] = password
-                        self.path.write_text(yaml.safe_dump(self.spec, sort_keys=False))
+                password = self._resolve_password()
                 status.update(f"[green]Installed[/green] — https://{ip}/  (admin / {password or '?'})")
             elif result == "installing":
                 status.update(f"[yellow]Still installing...[/yellow]{ip_note}")
@@ -519,6 +524,14 @@ class EnvironmentDetailScreen(Screen):
                 status.update(f"[red]Install failed ({result.split(':', 1)[1]} step)[/red]{ip_note}")
             else:
                 status.update(f"[yellow]{result}[/yellow]{ip_note}")
+
+        elif action == "copy_password":
+            password = self._resolve_password()
+            if password:
+                self.app.copy_to_clipboard(password)
+                status.update(f"[green]Copied to clipboard.[/green] (admin / {password})")
+            else:
+                status.update("[yellow]No password known yet — check install status first.[/yellow]")
 
         elif action == "log":
             with self.app.suspend():

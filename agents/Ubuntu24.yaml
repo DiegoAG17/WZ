@@ -1,0 +1,7 @@
+name: Ubuntu24
+distro_label: Ubuntu 24.04
+image: images:ubuntu/24.04
+pkg_family: apt
+environment: Wazuh
+version: 4.14.10
+created_at: '2026-11-12T21:22:49.619721+00:00'
