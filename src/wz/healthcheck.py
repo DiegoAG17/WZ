@@ -50,18 +50,26 @@ def check_incus_service() -> Check:
 
 def check_incus_admin_group() -> Check:
     try:
-        members = grp.getgrnam("incus-admin").gr_mem
-        uid_name = os.environ.get("USER") or os.getlogin()
-        in_group = uid_name in members
+        group = grp.getgrnam("incus-admin")
     except KeyError:
         return Check(
             "incus-admin group", False, "group does not exist yet (created on incus install)",
         )
-    if in_group:
-        return Check("incus-admin group", True, f"{uid_name} is a member")
+    uid_name = os.environ.get("USER") or os.getlogin()
+    in_group_file = uid_name in group.gr_mem
+    live_member = group.gr_gid in os.getgroups()
+
+    if live_member:
+        return Check("incus-admin group", True, f"{uid_name} is a member (active in this session)")
+    if in_group_file:
+        return Check(
+            "incus-admin group", False,
+            f"{uid_name} is listed in /etc/group, but this shell's session hasn't picked it up yet",
+            fix="newgrp incus-admin   # this shell only; log out/in to fix it everywhere",
+        )
     return Check(
         "incus-admin group", False, f"{uid_name} not in incus-admin",
-        fix=f"sudo usermod -aG incus-admin $USER   # then log out/in, or: newgrp incus-admin",
+        fix="sudo usermod -aG incus-admin $USER   # then log out/in, or: newgrp incus-admin",
     )
 
 
@@ -89,6 +97,13 @@ def check_subuid() -> Check:
 def check_storage_pool() -> Check:
     rc, out = _run(["incus", "storage", "list", "-f", "csv"])
     if rc != 0:
+        if "permission" in out.lower():
+            return Check(
+                "incus storage pool", False,
+                "permission denied talking to the Incus socket — this shell's incus-admin "
+                "membership hasn't refreshed yet",
+                fix="newgrp incus-admin   # this shell only; log out/in to fix it everywhere",
+            )
         return Check("incus storage pool", False, "incus not reachable (service down or not installed)")
     if "default" in out:
         return Check("incus storage pool", True, "pool 'default' exists")
@@ -133,25 +148,6 @@ def check_firewalld_bridge() -> Check:
     )
 
 
-def check_docker_forward_conflict() -> Check:
-    if not shutil.which("docker"):
-        return Check("docker FORWARD policy", True, "docker not installed")
-    rc, out = _run(["sudo", "-n", "iptables", "-L", "FORWARD"])
-    if rc != 0:
-        return Check(
-            "docker FORWARD policy", True,
-            "docker present — could not check iptables without a password prompt; "
-            "if Incus containers can't reach the internet, check FORWARD policy manually",
-        )
-    if "policy DROP" in out or "DROP" in out.splitlines()[0]:
-        return Check(
-            "docker FORWARD policy", False,
-            "FORWARD policy may DROP traffic from incusbr0 (Docker sets this)",
-            fix="sudo iptables -I DOCKER-USER -i incusbr0 -j ACCEPT   # adjust to your setup",
-        )
-    return Check("docker FORWARD policy", True, "no obvious DROP policy")
-
-
 ALL_CHECKS = [
     check_incus_installed,
     check_incus_service,
@@ -161,7 +157,6 @@ ALL_CHECKS = [
     check_btrfs_compression,
     check_vm_max_map_count,
     check_firewalld_bridge,
-    check_docker_forward_conflict,
 ]
 
 
