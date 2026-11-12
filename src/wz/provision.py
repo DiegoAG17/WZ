@@ -90,6 +90,17 @@ def hostname_resolution_configured() -> bool:
     return rc == 0 and "~incus" in out
 
 
+def get_container_memory_gb(name: str) -> float | None:
+    rc, out = _host(["incus", "info", name])
+    if rc != 0:
+        return None
+    m = re.search(r"Memory \(current\):\s*([\d.]+)\s*(G|M)iB", out)
+    if not m:
+        return None
+    value = float(m.group(1))
+    return value / 1024 if m.group(2) == "M" else value
+
+
 def container_exists(name: str) -> bool:
     rc, out = _host(["incus", "list", name, "-f", "csv", "-c", "n"])
     return rc == 0 and name in out.split()

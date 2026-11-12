@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
+from collections import deque
 
 from rich.console import Console
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Footer, Header, OptionList, Static
+from textual.widgets import Footer, Header, OptionList, Sparkline, Static
 
 from wz.environments import create_environment_wizard, list_existing_specs
 from wz.healthcheck import run_healthcheck
 from wz.manage import manage_environments_menu
-from wz.provision import container_exists, container_state, get_ip
+from wz.provision import (
+    container_exists,
+    container_state,
+    get_container_memory_gb,
+    get_ip,
+)
 from wz.versions import update_versions
 
 MENU_ITEMS = [
@@ -23,6 +30,13 @@ MENU_ITEMS = [
     ("Healthcheck", "healthcheck"),
     ("Quit", "quit"),
 ]
+
+LOGO = r"""[bold cyan] ██╗    ██╗███████╗
+ ██║    ██║╚══███╔╝
+ ██║ █╗ ██║  ███╔╝
+ ██║███╗██║ ███╔╝
+ ╚███╔███╔╝███████╗
+  ╚══╝╚══╝ ╚══════╝[/bold cyan]"""
 
 
 def read_meminfo() -> tuple[int, int]:
@@ -41,16 +55,55 @@ def read_meminfo() -> tuple[int, int]:
     return total, available
 
 
-def render_bar(used_fraction: float, width: int = 20) -> str:
-    used_fraction = max(0.0, min(1.0, used_fraction))
-    filled = int(used_fraction * width)
-    return "█" * filled + "░" * (width - filled)
+def read_uptime_seconds() -> float:
+    try:
+        with open("/proc/uptime") as f:
+            return float(f.read().split()[0])
+    except (OSError, ValueError):
+        return 0.0
 
 
-class ResourcePanel(Static):
-    """Host RAM + disk gauges — the btop-style side panel."""
+def format_uptime(seconds: float) -> str:
+    days, rem = divmod(int(seconds), 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h {minutes}m"
+    return f"{hours}h {minutes}m"
+
+
+def get_incus_version() -> str:
+    try:
+        p = subprocess.run(["incus", "--version"], capture_output=True, text=True, timeout=5)
+        return p.stdout.strip() or "?"
+    except Exception:
+        return "?"
+
+
+def render_bar(fraction: float, width: int = 18) -> str:
+    """A btop-style threshold-colored gauge: green/yellow/red by severity."""
+    fraction = max(0.0, min(1.0, fraction))
+    filled = round(fraction * width)
+    color = "green" if fraction < 0.6 else "yellow" if fraction < 0.85 else "red"
+    bar = "█" * filled + "░" * (width - filled)
+    return f"[{color}]{bar}[/{color}]"
+
+
+class ResourcePanel(Vertical):
+    """Host RAM + disk — the btop-style 'host' corner panel."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.border_title = "1 host"
+        self._ram_history: deque[float] = deque([0.0] * 40, maxlen=40)
+        self._incus_version = "?"
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="host_text")
+        yield Sparkline([], id="ram_spark", summary_function=max)
 
     def on_mount(self) -> None:
+        self._incus_version = get_incus_version()
         self.set_interval(2.0, self.refresh_stats)
         self.refresh_stats()
 
@@ -58,25 +111,29 @@ class ResourcePanel(Static):
         total_kb, avail_kb = read_meminfo()
         used_kb = max(total_kb - avail_kb, 0)
         mem_fraction = (used_kb / total_kb) if total_kb else 0.0
-        mem_used_gb = used_kb / 1024 / 1024
-        mem_total_gb = total_kb / 1024 / 1024
+        self._ram_history.append(mem_fraction * 100)
 
         disk = shutil.disk_usage("/")
         disk_fraction = (disk.used / disk.total) if disk.total else 0.0
-        disk_used_gb = disk.used / (1024**3)
-        disk_total_gb = disk.total / (1024**3)
 
-        self.update(
-            "[bold]Host[/bold]\n\n"
-            f"RAM  {render_bar(mem_fraction)}\n"
-            f"     {mem_used_gb:.1f} / {mem_total_gb:.1f} GB\n\n"
-            f"Disk {render_bar(disk_fraction)}\n"
-            f"     {disk_used_gb:.0f} / {disk_total_gb:.0f} GB"
+        text = (
+            f"[bold cyan]RAM[/bold cyan]  {render_bar(mem_fraction)} {mem_fraction * 100:3.0f}%\n"
+            f"      {used_kb / 1024 / 1024:.1f} / {total_kb / 1024 / 1024:.1f} GB\n\n"
+            f"[bold cyan]Disk[/bold cyan] {render_bar(disk_fraction)} {disk_fraction * 100:3.0f}%\n"
+            f"      {disk.used / (1024 ** 3):.0f} / {disk.total / (1024 ** 3):.0f} GB\n\n"
+            f"[dim]uptime[/dim]  {format_uptime(read_uptime_seconds())}\n"
+            f"[dim]incus[/dim]   {self._incus_version}"
         )
+        self.query_one("#host_text", Static).update(text)
+        self.query_one("#ram_spark", Sparkline).data = list(self._ram_history)
 
 
 class EnvironmentsPanel(Static):
-    """Environments + agents status — the other btop-style side panel."""
+    """Environments + agents status — the other btop-style corner panel."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.border_title = "environments"
 
     def on_mount(self) -> None:
         self.set_interval(3.0, self.refresh_envs)
@@ -84,19 +141,25 @@ class EnvironmentsPanel(Static):
 
     def refresh_envs(self) -> None:
         specs = list_existing_specs()
-        lines = ["[bold]Environments[/bold]\n"]
+        lines = []
         if not specs:
             lines.append("[dim](none yet)[/dim]")
         for path in specs:
             name = path.stem
             if container_exists(name):
                 state = container_state(name)
-                color = "green" if state == "RUNNING" else "yellow"
-                ip = get_ip(name) if state == "RUNNING" else ""
-                lines.append(f"[{color}]{state.lower():9}[/{color}] {name}  [dim]{ip}[/dim]")
+                if state == "RUNNING":
+                    ip = get_ip(name) or ""
+                    mem = get_container_memory_gb(name)
+                    mem_text = f"{mem:.1f} GB" if mem is not None else ""
+                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]")
+                    lines.append(f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]")
+                else:
+                    lines.append(f"[yellow]●[/yellow] {name}  [dim](stopped)[/dim]")
             else:
-                lines.append(f"[dim]spec only [/dim] {name}")
-        lines.append("\n[bold]Agents[/bold]\n")
+                lines.append(f"[dim]○ {name}  (spec only)[/dim]")
+        lines.append("")
+        lines.append("[bold]agents[/bold]")
         lines.append("[dim](not built yet)[/dim]")
         self.update("\n".join(lines))
 
@@ -108,15 +171,38 @@ class WzApp(App):
     CSS = """
     Screen {
         layout: horizontal;
+        align: left top;
     }
-    #left, #right {
-        width: 34;
+    #left {
+        width: 1fr;
+        min-width: 28;
+        height: auto;
+        border: round cyan;
+        padding: 1;
+    }
+    #left Static, #left Sparkline {
+        margin-top: 1;
+    }
+    #center {
+        width: 2fr;
+        min-width: 30;
+        height: auto;
         border: round $primary;
         padding: 1;
     }
-    #center {
+    #logo {
+        height: auto;
+        content-align: center middle;
+        margin-bottom: 1;
+    }
+    #menu {
+        height: auto;
+    }
+    #right {
         width: 1fr;
-        border: round $primary;
+        min-width: 28;
+        height: auto;
+        border: round magenta;
         padding: 1;
     }
     """
@@ -125,11 +211,15 @@ class WzApp(App):
         (str(i + 1), f"select({i})", label) for i, (label, _) in enumerate(MENU_ITEMS)
     ]
 
+    def on_mount(self) -> None:
+        self.theme = "nord"
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Horizontal():
             yield ResourcePanel(id="left")
             with Vertical(id="center"):
+                yield Static(LOGO, id="logo")
                 yield OptionList(*(label for label, _ in MENU_ITEMS), id="menu")
             yield EnvironmentsPanel(id="right")
         yield Footer()
