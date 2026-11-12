@@ -4,21 +4,19 @@ import shutil
 import subprocess
 from collections import deque
 
-from rich.console import Console
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.screen import Screen
 from textual.widgets import Footer, Header, OptionList, Sparkline, Static
 
-from wz.environments import create_environment_wizard, list_existing_specs
-from wz.healthcheck import run_healthcheck
-from wz.manage import manage_environments_menu
+from wz.environments import list_existing_specs
 from wz.provision import (
     container_exists,
     container_state,
     get_container_memory_gb,
     get_ip,
 )
-from wz.versions import update_versions
+from wz.screens import CreateEnvironmentScreen, EnvironmentsScreen, HealthcheckScreen, VersionsScreen
 
 MENU_ITEMS = [
     ("Create environment", "create"),
@@ -36,7 +34,8 @@ LOGO = r"""[bold cyan] ██╗    ██╗███████╗
  ██║ █╗ ██║  ███╔╝
  ██║███╗██║ ███╔╝
  ╚███╔███╔╝███████╗
-  ╚══╝╚══╝ ╚══════╝[/bold cyan]"""
+  ╚══╝╚══╝ ╚══════╝[/bold cyan]
+[dim]Wazuh lab environments on Incus — lightweight, fast, disposable.[/dim]"""
 
 
 def read_meminfo() -> tuple[int, int]:
@@ -100,6 +99,7 @@ class ResourcePanel(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(id="host_text")
+        yield Static("[dim]RAM history (last ~80s)[/dim]", id="ram_spark_label")
         yield Sparkline([], id="ram_spark", summary_function=max)
 
     def on_mount(self) -> None:
@@ -164,12 +164,14 @@ class EnvironmentsPanel(Static):
         self.update("\n".join(lines))
 
 
-class WzApp(App):
-    TITLE = "wz"
-    SUB_TITLE = "Wazuh lab environments on Incus"
+class DashboardScreen(Screen):
+    """The home screen. Its BINDINGS (number-key shortcuts) are naturally
+    scoped to when this screen is actually active — unlike putting them on
+    the App class, which would make them fire globally, even while a sub-
+    screen is open or while typing into an Input field."""
 
     CSS = """
-    Screen {
+    DashboardScreen {
         layout: horizontal;
         align: left top;
     }
@@ -211,9 +213,6 @@ class WzApp(App):
         (str(i + 1), f"select({i})", label) for i, (label, _) in enumerate(MENU_ITEMS)
     ]
 
-    def on_mount(self) -> None:
-        self.theme = "nord"
-
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Horizontal():
@@ -223,6 +222,9 @@ class WzApp(App):
                 yield OptionList(*(label for label, _ in MENU_ITEMS), id="menu")
             yield EnvironmentsPanel(id="right")
         yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#menu", OptionList).highlighted = 0
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_index is not None:
@@ -234,24 +236,27 @@ class WzApp(App):
     def run_menu_action(self, index: int) -> None:
         _, action = MENU_ITEMS[index]
         if action == "quit":
-            self.exit()
+            self.app.exit()
             return
+        elif action == "create":
+            self.app.push_screen(CreateEnvironmentScreen())
+        elif action == "manage":
+            self.app.push_screen(EnvironmentsScreen())
+        elif action == "healthcheck":
+            self.app.push_screen(HealthcheckScreen())
+        elif action == "check_versions":
+            self.app.push_screen(VersionsScreen())
+        else:
+            self.notify(f"'{action}' isn't wired up yet — coming soon.", severity="warning")
 
-        console = Console()
-        with self.suspend():
-            console.print()
-            if action == "create":
-                create_environment_wizard(console)
-            elif action == "manage":
-                manage_environments_menu(console)
-            elif action == "healthcheck":
-                run_healthcheck(console)
-            elif action == "check_versions":
-                update_versions(console)
-            else:
-                console.print(f"[yellow]'{action}' isn't wired up yet — coming soon.[/yellow]")
-            console.print("\n[dim]Press Enter to return to the dashboard...[/dim]")
-            input()
+
+class WzApp(App):
+    TITLE = "wz"
+    SUB_TITLE = "Wazuh lab environments on Incus"
+
+    def on_mount(self) -> None:
+        self.theme = "nord"
+        self.push_screen(DashboardScreen())
 
 
 def run() -> None:

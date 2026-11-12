@@ -1,0 +1,557 @@
+from __future__ import annotations
+
+import ipaddress
+import secrets
+import string
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+import yaml
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen, Screen
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    OptionList,
+    RadioButton,
+    RadioSet,
+    Static,
+)
+
+from wz.environments import (
+    ENV_DIR,
+    WAZUH_PASSWORD_SYMBOLS,
+    is_valid_wazuh_password,
+    list_existing_specs,
+)
+from wz.healthcheck import ALL_CHECKS
+from wz.provision import (
+    container_exists,
+    container_state,
+    extract_installer_password,
+    follow_provision_log,
+    get_bridge_network,
+    get_ip,
+    provisioning_status,
+    retry_provisioning,
+    start_container,
+    start_provisioning,
+    stop_container,
+)
+from wz.versions import OTHER_VERSION_LABEL, fetch_latest_versions, load_versions, save_versions
+
+
+def generate_valid_password(length: int = 20) -> str:
+    rng = secrets.SystemRandom()
+    required = [
+        rng.choice(string.ascii_uppercase),
+        rng.choice(string.ascii_lowercase),
+        rng.choice(string.digits),
+        rng.choice(WAZUH_PASSWORD_SYMBOLS),
+    ]
+    pool = string.ascii_letters + string.digits + WAZUH_PASSWORD_SYMBOLS
+    required += [rng.choice(pool) for _ in range(length - len(required))]
+    rng.shuffle(required)
+    return "".join(required)
+
+
+# ---------------------------------------------------------------------------
+# Reusable confirm modal
+# ---------------------------------------------------------------------------
+
+
+class ConfirmScreen(ModalScreen[bool]):
+    CSS = """
+    ConfirmScreen {
+        align: center middle;
+    }
+    #confirm_box {
+        width: 60;
+        height: auto;
+        border: round $warning;
+        padding: 1 2;
+        background: $surface;
+    }
+    #confirm_buttons {
+        height: auto;
+        align: right middle;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self._message = message
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm_box"):
+            yield Static(self._message, id="confirm_message")
+            with Horizontal(id="confirm_buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Confirm", id="confirm", variant="error")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(event.button.id == "confirm")
+
+
+# ---------------------------------------------------------------------------
+# Healthcheck
+# ---------------------------------------------------------------------------
+
+
+class HealthcheckScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield DataTable(id="hc_table")
+        yield Static(id="hc_fixes")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one(DataTable)
+        table.add_columns("Check", "Status", "Detail")
+        self.refresh_checks()
+
+    def refresh_checks(self) -> None:
+        table = self.query_one(DataTable)
+        table.clear()
+        results = [c() for c in ALL_CHECKS]
+        for r in results:
+            status = "[green]ok[/green]" if r.ok else "[red]fail[/red]"
+            table.add_row(r.name, status, r.detail)
+
+        fixes = [r for r in results if not r.ok and r.fix]
+        fixes_widget = self.query_one("#hc_fixes", Static)
+        if fixes:
+            lines = ["[bold yellow]Suggested commands (run these yourself):[/bold yellow]"]
+            for r in fixes:
+                lines.append(f"[dim]# {r.name}[/dim]")
+                lines.append(r.fix)
+            fixes_widget.update("\n".join(lines))
+        else:
+            fixes_widget.update("[bold green]All checks passed.[/bold green]")
+
+
+# ---------------------------------------------------------------------------
+# Wazuh versions
+# ---------------------------------------------------------------------------
+
+
+class VersionsScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #versions_list {
+        height: 12;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static("[bold]Wazuh versions[/bold] (cached locally; refresh to check GitHub)")
+        yield OptionList(id="versions_list")
+        yield Button("Check for new versions online", id="refresh_versions")
+        yield Static(id="versions_status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._populate(load_versions())
+
+    def _populate(self, versions: list[tuple[str, str]]) -> None:
+        opts = self.query_one("#versions_list", OptionList)
+        opts.clear_options()
+        for ver, note in versions:
+            opts.add_option(f"{ver}" + (f"   ({note})" if note else ""))
+        if versions:
+            opts.highlighted = 0
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id != "refresh_versions":
+            return
+        status = self.query_one("#versions_status", Static)
+        status.update("[dim]Checking github.com/wazuh/wazuh for new releases...[/dim]")
+        try:
+            versions = fetch_latest_versions()
+        except Exception as e:
+            status.update(f"[red]Could not reach GitHub: {e}[/red]")
+            return
+        if not versions:
+            status.update("[yellow]No releases found.[/yellow]")
+            return
+        save_versions(versions)
+        self._populate(versions)
+        status.update(f"[green]Updated — {len(versions)} versions cached.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# Create environment
+# ---------------------------------------------------------------------------
+
+
+class CreateEnvironmentScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    .hidden {
+        display: none;
+    }
+    RadioSet {
+        height: auto;
+        max-height: 10;
+    }
+    #template_choice, #version_choice {
+        height: 8;
+    }
+    #creds_choice, #network_choice {
+        height: 5;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with VerticalScroll():
+            specs = list_existing_specs()
+            if specs:
+                yield Static("[bold]Base this on an existing environment's settings?[/bold]")
+                with RadioSet(id="template_choice"):
+                    yield RadioButton("No, start fresh", value=True)
+                    for path in specs:
+                        yield RadioButton(f"{path.stem} (reuse its version + credentials)")
+
+            yield Static("[bold]Environment name[/bold]")
+            yield Input(placeholder="e.g. ticket-1234", id="name_input")
+
+            yield Static("[bold]Wazuh version[/bold]", id="version_label")
+            with RadioSet(id="version_choice"):
+                for ver, note in load_versions():
+                    yield RadioButton(f"{ver}" + (f"  ({note})" if note else ""), value=True)
+                yield RadioButton(OTHER_VERSION_LABEL)
+            yield Input(placeholder="custom version string", id="version_custom", classes="hidden")
+
+            yield Static("[bold]Admin credentials[/bold]", id="creds_label")
+            with RadioSet(id="creds_choice"):
+                yield RadioButton("Default — keep the installer's own generated password", value=True)
+                yield RadioButton("Generate a random secure password")
+                yield RadioButton("Enter a custom password")
+            yield Input(placeholder="custom password", password=True, id="creds_custom", classes="hidden")
+
+            yield Static("[bold]Networking[/bold]", id="network_label")
+            with RadioSet(id="network_choice"):
+                yield RadioButton("Automatic (DHCP)", value=True)
+                yield RadioButton("Static IP")
+            yield Input(placeholder="e.g. 10.154.221.50", id="network_custom", classes="hidden")
+
+            yield Static(id="create_status")
+            yield Button("Create", id="create_submit", variant="success")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        if not list_existing_specs():
+            self._set_template_mode(False)
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        if event.radio_set.id == "template_choice":
+            self._set_template_mode(event.index != 0)
+        elif event.radio_set.id == "version_choice":
+            versions = load_versions()
+            self.query_one("#version_custom", Input).display = event.index == len(versions)
+        elif event.radio_set.id == "creds_choice":
+            self.query_one("#creds_custom", Input).display = event.index == 2
+        elif event.radio_set.id == "network_choice":
+            self.query_one("#network_custom", Input).display = event.index == 1
+
+    def _set_template_mode(self, using_template: bool) -> None:
+        for widget_id in ("version_label", "version_choice", "creds_label", "creds_choice"):
+            self.query_one(f"#{widget_id}").display = not using_template
+        self.query_one("#version_custom", Input).display = False
+        self.query_one("#creds_custom", Input).display = False
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "create_submit":
+            self._submit()
+
+    def _submit(self) -> None:
+        status = self.query_one("#create_status", Static)
+        name = self.query_one("#name_input", Input).value.strip()
+        if not name:
+            status.update("[red]Environment name is required.[/red]")
+            return
+
+        specs = list_existing_specs()
+        template_set = self.query_one("#template_choice", RadioSet) if specs else None
+        using_template = bool(template_set and template_set.pressed_index not in (None, 0))
+
+        if using_template:
+            template_path = specs[template_set.pressed_index - 1]
+            template = yaml.safe_load(template_path.read_text())
+            version = template["version"]
+            admin_username = template["credentials"]["admin_username"]
+            admin_password = template["credentials"]["admin_password"]
+        else:
+            version_set = self.query_one("#version_choice", RadioSet)
+            versions = load_versions()
+            if version_set.pressed_index is None:
+                status.update("[red]Pick a Wazuh version.[/red]")
+                return
+            if version_set.pressed_index == len(versions):
+                version = self.query_one("#version_custom", Input).value.strip()
+                if not version:
+                    status.update("[red]Enter a custom version string.[/red]")
+                    return
+            else:
+                version = versions[version_set.pressed_index][0]
+
+            creds_set = self.query_one("#creds_choice", RadioSet)
+            admin_username = "admin"
+            if creds_set.pressed_index == 1:
+                admin_password = generate_valid_password()
+            elif creds_set.pressed_index == 2:
+                admin_password = self.query_one("#creds_custom", Input).value
+                if not is_valid_wazuh_password(admin_password):
+                    status.update(
+                        f"[red]Password rejected by Wazuh's policy — needs 8-64 chars with "
+                        f"upper+lower+digit+symbol ({WAZUH_PASSWORD_SYMBOLS}).[/red]"
+                    )
+                    return
+            else:
+                admin_password = None
+
+        network_set = self.query_one("#network_choice", RadioSet)
+        if network_set.pressed_index == 1:
+            raw_ip = self.query_one("#network_custom", Input).value.strip()
+            try:
+                ip = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                status.update(f"[red]'{raw_ip}' isn't a valid IP address.[/red]")
+                return
+            iface = get_bridge_network()
+            if iface and ip not in iface.network:
+                status.update(f"[red]{ip} isn't inside the Incus bridge subnet {iface.network}.[/red]")
+                return
+            if iface and ip == iface.ip:
+                status.update(f"[red]{ip} is the bridge's own gateway address — pick another.[/red]")
+                return
+            network = {"mode": "static", "ip": str(ip)}
+        else:
+            network = {"mode": "dhcp"}
+
+        ENV_DIR.mkdir(parents=True, exist_ok=True)
+        spec_path = ENV_DIR / f"{name}.yaml"
+        spec = {
+            "name": name,
+            "version": version,
+            "credentials": {"admin_username": admin_username, "admin_password": admin_password},
+            "network": network,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        spec_path.write_text(yaml.safe_dump(spec, sort_keys=False))
+        status.update(f"[green]Spec saved: {spec_path}[/green]  —  provision it from 'Manage existing environments'.")
+
+
+# ---------------------------------------------------------------------------
+# Manage existing environments
+# ---------------------------------------------------------------------------
+
+
+class EnvironmentsScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #env_list {
+        height: 14;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static("[bold]Environments[/bold] — select one")
+        yield OptionList(id="env_list")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+
+    def refresh_list(self) -> None:
+        opts = self.query_one("#env_list", OptionList)
+        opts.clear_options()
+        self._specs = list_existing_specs()
+        if not self._specs:
+            opts.add_option("(no environments yet — use Create environment)")
+            return
+        for path in self._specs:
+            name = path.stem
+            if container_exists(name):
+                state = container_state(name)
+                color = "green" if state == "RUNNING" else "yellow"
+                opts.add_option(f"{name}   [{color}]{state.lower()}[/{color}]")
+            else:
+                opts.add_option(f"{name}   [dim]spec only[/dim]")
+        opts.highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if not self._specs:
+            return
+        path = self._specs[event.option_index]
+        self.app.push_screen(EnvironmentDetailScreen(path))
+
+
+class EnvironmentDetailScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #detail_actions {
+        height: 8;
+    }
+    """
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path
+        self.spec = yaml.safe_load(path.read_text())
+        self.env_name = self.spec["name"]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(id="detail_title")
+        yield OptionList(id="detail_actions")
+        yield Static(id="detail_status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_actions()
+
+    def refresh_actions(self) -> None:
+        exists = container_exists(self.env_name)
+        state = container_state(self.env_name) if exists else "SPEC ONLY"
+        self.query_one("#detail_title", Static).update(f"[bold]{self.env_name}[/bold]  ({state.lower()})")
+
+        self._actions: list[tuple[str, str]] = []
+        if exists and state == "RUNNING":
+            self._actions.append(("Check install status", "status"))
+            self._actions.append(("View install log (live, Ctrl+C to stop)", "log"))
+            if provisioning_status(self.env_name).startswith("failed"):
+                self._actions.append(("Retry install", "retry"))
+            self._actions.append(("Shell in", "shell"))
+            self._actions.append(("Stop", "stop"))
+            self._actions.append(("Destroy", "destroy"))
+        elif exists:
+            self._actions.append(("Start", "start"))
+            self._actions.append(("Destroy", "destroy"))
+        else:
+            self._actions.append(("Provision now (install Wazuh)", "provision"))
+            self._actions.append(("Delete spec", "delete_spec"))
+
+        opts = self.query_one("#detail_actions", OptionList)
+        opts.clear_options()
+        for label, _ in self._actions:
+            opts.add_option(label)
+        opts.highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        _, action = self._actions[event.option_index]
+        self.run_action_for(action)
+
+    def run_action_for(self, action: str) -> None:
+        status = self.query_one("#detail_status", Static)
+
+        if action == "status":
+            result = provisioning_status(self.env_name)
+            ip = get_ip(self.env_name)
+            ip_note = f"  (IP: {ip})" if ip else ""
+            if result == "done" and ip:
+                password = self.spec["credentials"].get("admin_password")
+                if not password:
+                    password = extract_installer_password(self.env_name)
+                    if password:
+                        self.spec["credentials"]["admin_password"] = password
+                        self.path.write_text(yaml.safe_dump(self.spec, sort_keys=False))
+                status.update(f"[green]Installed[/green] — https://{ip}/  (admin / {password or '?'})")
+            elif result == "installing":
+                status.update(f"[yellow]Still installing...[/yellow]{ip_note}")
+            elif result.startswith("failed"):
+                status.update(f"[red]Install failed ({result.split(':', 1)[1]} step)[/red]{ip_note}")
+            else:
+                status.update(f"[yellow]{result}[/yellow]{ip_note}")
+
+        elif action == "log":
+            with self.app.suspend():
+                print(f"\nFollowing /root/provision.log on '{self.env_name}' — Ctrl+C to stop.\n")
+                follow_provision_log(self.env_name)
+            self.refresh_actions()
+
+        elif action == "shell":
+            with self.app.suspend():
+                print(f"\nOpening a shell in '{self.env_name}' — type 'exit' or Ctrl+D to return.\n")
+                subprocess.run(["incus", "exec", self.env_name, "--", "bash"])
+            self.refresh_actions()
+
+        elif action == "retry":
+            status.update("[dim]Retrying install...[/dim]")
+            retry_provisioning(_DummyConsole(status), self.spec)
+
+        elif action == "provision":
+            status.update("[dim]Launching...[/dim]")
+            start_provisioning(_DummyConsole(status), self.spec)
+            self.refresh_actions()
+
+        elif action == "start":
+            ok, out = start_container(self.env_name)
+            status.update("[green]Started.[/green]" if ok else f"[red]Failed:[/red] {out}")
+            self.refresh_actions()
+
+        elif action == "stop":
+            def do_stop(confirmed: bool) -> None:
+                if not confirmed:
+                    return
+                ok, out = stop_container(self.env_name)
+                status.update("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                self.refresh_actions()
+
+            if provisioning_status(self.env_name) == "installing":
+                self.app.push_screen(
+                    ConfirmScreen(f"'{self.env_name}' may still be mid-install — stop anyway?"), do_stop
+                )
+            else:
+                do_stop(True)
+
+        elif action == "delete_spec":
+            def do_delete(confirmed: bool) -> None:
+                if confirmed:
+                    self.path.unlink()
+                    self.app.pop_screen()
+
+            self.app.push_screen(ConfirmScreen(f"Delete the spec for '{self.env_name}'?"), do_delete)
+
+        elif action == "destroy":
+            def do_destroy(confirmed: bool) -> None:
+                if not confirmed:
+                    return
+                p = subprocess.run(["incus", "delete", self.env_name, "--force"], capture_output=True, text=True)
+                if p.returncode == 0:
+                    status.update(f"[green]Destroyed '{self.env_name}'.[/green]")
+                    self.refresh_actions()
+                else:
+                    status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
+
+            self.app.push_screen(
+                ConfirmScreen(f"Destroy '{self.env_name}'? This deletes the container and all its data."), do_destroy
+            )
+
+
+class _DummyConsole:
+    """Adapts Rich-console-style .print() calls from provision.py onto a
+    Textual Static widget, so that logic can stay console-agnostic."""
+
+    def __init__(self, widget: Static) -> None:
+        self._widget = widget
+
+    def print(self, *args, **kwargs) -> None:
+        text = " ".join(str(a) for a in args)
+        if text.strip():
+            self._widget.update(text)
