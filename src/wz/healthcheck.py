@@ -42,6 +42,12 @@ def check_incus_service() -> Check:
     rc, out = _run(["systemctl", "is-active", "incus"])
     if rc == 0 and out.strip() == "active":
         return Check("incus service", True, "active")
+    # incus.service is socket-activated — right after boot it's legitimately
+    # "inactive" until something first touches the socket. That's fine as long
+    # as the socket itself is enabled and will start it on demand.
+    rc2, out2 = _run(["systemctl", "is-enabled", "incus.socket"])
+    if rc2 == 0 and out2.strip() == "enabled":
+        return Check("incus service", True, "inactive, but incus.socket is enabled (starts on first use)")
     return Check(
         "incus service", False, out or "inactive",
         fix="sudo systemctl enable --now incus",
