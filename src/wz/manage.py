@@ -53,12 +53,13 @@ def manage_environments_menu(console: Console) -> None:
         if action == 1:
             status = provisioning_status(name)
             ip = get_ip(name)
+            ip_note = f"  (IP: {ip})" if ip else ""
             if status == "done" and ip:
                 console.print(f"[green]done[/green] — dashboard: https://{ip}/")
             elif status.startswith("failed"):
-                console.print(f"[red]{status}[/red] — check: incus exec {name} -- tail -n 50 /root/provision.log")
+                console.print(f"[red]{status}[/red]{ip_note} — check: incus exec {name} -- tail -n 50 /root/provision.log")
             else:
-                console.print(f"[yellow]{status}[/yellow]")
+                console.print(f"[yellow]{status}[/yellow]{ip_note}")
         elif action == 2:
             console.print(f"[dim]Run this yourself:[/dim] incus exec {name} -- bash")
         elif action == 3:
