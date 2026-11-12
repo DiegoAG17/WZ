@@ -7,6 +7,7 @@ from rich.prompt import IntPrompt
 from wz.banner import print_banner
 from wz.environments import create_environment_wizard
 from wz.healthcheck import run_healthcheck
+from wz.incus_group import ensure_incus_admin_group
 from wz.versions import update_versions
 
 app = typer.Typer(
@@ -61,6 +62,7 @@ def _main_menu() -> None:
 
 @app.callback(invoke_without_command=True)
 def main(ctx: typer.Context) -> None:
+    ensure_incus_admin_group()
     if ctx.invoked_subcommand is not None:
         return
     print_banner(console)
