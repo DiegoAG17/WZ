@@ -484,6 +484,7 @@ class EnvironmentDetailScreen(Screen):
         self._actions: list[tuple[str, str]] = []
         if exists and state == "RUNNING":
             self._actions.append(("Check install status", "status"))
+            self._actions.append(("Copy admin password", "copy_password"))
             self._actions.append(("View install log (live, Ctrl+C to stop)", "log"))
             if provisioning_status(self.env_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
@@ -516,16 +517,6 @@ class EnvironmentDetailScreen(Screen):
             ip_note = f"  (IP: {ip})" if ip else ""
             if result == "done" and ip:
                 password = self._resolve_password()
-                # Suspend to a plain terminal to show this — mouse text-selection
-                # doesn't work reliably inside the TUI (it captures mouse events),
-                # but it works perfectly in a normal terminal, which this is.
-                with self.app.suspend():
-                    print(f"\n{self.env_name} — installed\n")
-                    print(f"  Dashboard:  https://{ip}/")
-                    print("  User:       admin")
-                    print(f"  Password:   {password or '?'}")
-                    print("\nSelect the password above with your mouse to copy it normally.")
-                    input("\nPress Enter to return to wz...")
                 status.update(f"[green]Installed[/green] — https://{ip}/  (admin / {password or '?'})")
             elif result == "installing":
                 status.update(f"[yellow]Still installing...[/yellow]{ip_note}")
@@ -533,6 +524,20 @@ class EnvironmentDetailScreen(Screen):
                 status.update(f"[red]Install failed ({result.split(':', 1)[1]} step)[/red]{ip_note}")
             else:
                 status.update(f"[yellow]{result}[/yellow]{ip_note}")
+
+        elif action == "copy_password":
+            password = self._resolve_password()
+            if not password:
+                status.update("[yellow]No password known yet — check install status first.[/yellow]")
+            else:
+                # Suspend to a plain terminal — mouse text-selection doesn't work
+                # reliably inside the TUI (it captures mouse events), but works
+                # normally here. Only username/password, no IP/URL clutter.
+                with self.app.suspend():
+                    print("\nUser:      admin")
+                    print(f"Password:  {password}")
+                    print("\nSelect the password above with your mouse to copy it normally.")
+                    input("\nPress Enter to return to wz...")
 
         elif action == "log":
             with self.app.suspend():
