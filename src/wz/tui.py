@@ -32,12 +32,10 @@ MENU_ITEMS = [
     ("Quit", "quit"),
 ]
 
-LOGO = r"""[bold #00ff41] ██╗    ██╗███████╗
- ██║    ██║╚══███╔╝
- ██║ █╗ ██║  ███╔╝
- ██║███╗██║ ███╔╝
- ╚███╔███╔╝███████╗
-  ╚══╝╚══╝ ╚══════╝[/bold #00ff41]
+LOGO = r"""[bold #00ff41] _      ______
+| | /| / /_  /
+| |/ |/ / / /_
+|__/|__/ /___/[/bold #00ff41]
 [dim]Wazuh lab environments on Incus — lightweight, fast, disposable.[/dim]"""
 
 HACKER_THEME = Theme(
