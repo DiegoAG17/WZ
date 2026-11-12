@@ -34,8 +34,8 @@ MENU_ITEMS = [
 
 LOGO = r"""[bold #00ff41] ██╗    ██╗███████╗
  ██║    ██║╚══███╔╝
- ██║ ██ ██║  ███╔╝
- ██║██████║ ███╔╝
+ ██║ ██ ██║  ███╔╝ 
+ ██║██████║ ███╔╝  
  ╚███╔███╔╝███████╗
   ╚══╝╚══╝ ╚══════╝[/bold #00ff41]
 [dim]Wazuh lab environments on Incus — lightweight, fast, disposable.[/dim]"""
