@@ -64,6 +64,25 @@ def container_exists(name: str) -> bool:
     return rc == 0 and name in out.split()
 
 
+def container_state(name: str) -> str:
+    """Returns 'RUNNING', 'STOPPED', or 'UNKNOWN' (the container's power state)."""
+    rc, out = _host(["incus", "list", name, "-f", "csv", "-c", "s"])
+    state = out.strip()
+    if rc == 0 and state:
+        return state.upper()
+    return "UNKNOWN"
+
+
+def start_container(name: str) -> tuple[bool, str]:
+    rc, out = _host(["incus", "start", name], timeout=60)
+    return rc == 0, out
+
+
+def stop_container(name: str) -> tuple[bool, str]:
+    rc, out = _host(["incus", "stop", name], timeout=60)
+    return rc == 0, out
+
+
 def _wait_for_network(console: Console, name: str, timeout: int = 60) -> bool:
     """Plain Incus container images (unlike the 'cloud' variants) don't ship
     cloud-init, so we can't wait on cloud-init status — poll for real DNS/internet
@@ -143,7 +162,11 @@ def start_provisioning(console: Console, spec: dict) -> bool:
 
 
 def provisioning_status(name: str) -> str:
-    """Returns 'running' | 'done' | 'failed:<step>' | 'unknown'."""
+    """Returns 'installing' | 'done' | 'failed:<step>' | 'unknown'.
+
+    Named 'installing' rather than 'running' on purpose: 'running' is also the
+    container's power state (see container_state()), and the two are easy to
+    confuse — this is specifically about the Wazuh install script's progress."""
     rc, out = _host(["incus", "exec", name, "--", "tail", "-n", "30", "/root/provision.log"])
     if rc != 0:
         return "unknown"
@@ -152,7 +175,7 @@ def provisioning_status(name: str) -> str:
     m = re.search(r"WZ_FAILED:(\S+)", out)
     if m:
         return f"failed:{m.group(1)}"
-    return "running"
+    return "installing"
 
 
 def tail_provision_log(name: str, lines: int = 20) -> str:

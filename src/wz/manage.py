@@ -7,7 +7,16 @@ from rich.console import Console
 from rich.prompt import Confirm, IntPrompt
 
 from wz.environments import list_existing_specs
-from wz.provision import container_exists, get_ip, provisioning_status, start_provisioning
+from wz.provision import (
+    container_exists,
+    container_state,
+    get_ip,
+    provisioning_status,
+    start_container,
+    start_provisioning,
+    stop_container,
+    tail_provision_log,
+)
 
 
 def _destroy(console: Console, name: str) -> None:
@@ -28,8 +37,10 @@ def manage_environments_menu(console: Console) -> None:
 
     console.print("\n[bold]Environments[/bold]")
     for i, path in enumerate(specs, start=1):
-        exists = container_exists(path.stem)
-        status = "[green]provisioned[/green]" if exists else "[dim]spec only[/dim]"
+        if container_exists(path.stem):
+            status = f"[green]{container_state(path.stem).lower()}[/green]"
+        else:
+            status = "[dim]spec only[/dim]"
         console.print(f"  [bold cyan]{i}[/bold cyan]) {path.stem}  ({status})")
     back_idx = len(specs) + 1
     console.print(f"  [bold cyan]{back_idx}[/bold cyan]) Back")
@@ -44,25 +55,65 @@ def manage_environments_menu(console: Console) -> None:
     exists = container_exists(name)
 
     if exists:
-        console.print(f"\n[bold]{name}[/bold]")
-        console.print("  1) Check install status")
-        console.print("  2) Shell in")
-        console.print("  3) Destroy")
-        console.print("  4) Back")
-        action = IntPrompt.ask("Select", choices=["1", "2", "3", "4"], show_choices=False)
-        if action == 1:
+        state = container_state(name)
+        running = state == "RUNNING"
+
+        options: list[tuple[str, str]] = []
+        if running:
+            options.append(("Check install status", "status"))
+            options.append(("View install log", "log"))
+            options.append(("Shell in", "shell"))
+            options.append(("Stop", "stop"))
+        else:
+            options.append(("Start", "start"))
+        options.append(("Destroy", "destroy"))
+        options.append(("Back", "back"))
+
+        console.print(f"\n[bold]{name}[/bold]  ({state.lower()})")
+        for i, (label, _) in enumerate(options, start=1):
+            console.print(f"  [bold cyan]{i}[/bold cyan]) {label}")
+        action = IntPrompt.ask(
+            "Select", choices=[str(i) for i in range(1, len(options) + 1)], show_choices=False
+        )
+        _, key = options[action - 1]
+
+        if key == "status":
             status = provisioning_status(name)
             ip = get_ip(name)
             ip_note = f"  (IP: {ip})" if ip else ""
             if status == "done" and ip:
-                console.print(f"[green]done[/green] — dashboard: https://{ip}/")
+                console.print(f"[green]Installed[/green] — dashboard: https://{ip}/  (admin / your chosen password)")
+            elif status == "installing":
+                console.print(f"[yellow]Still installing...[/yellow]{ip_note}")
             elif status.startswith("failed"):
-                console.print(f"[red]{status}[/red]{ip_note} — check: incus exec {name} -- tail -n 50 /root/provision.log")
+                console.print(
+                    f"[red]Install failed ({status.split(':', 1)[1]} step)[/red]{ip_note} — "
+                    f"check: incus exec {name} -- tail -n 50 /root/provision.log"
+                )
             else:
                 console.print(f"[yellow]{status}[/yellow]{ip_note}")
-        elif action == 2:
+        elif key == "log":
+            log = tail_provision_log(name, lines=60)
+            console.print(f"\n[bold]Last 60 lines of /root/provision.log on '{name}':[/bold]")
+            console.print(log or "[dim](empty — provisioning may not have started yet)[/dim]")
+        elif key == "shell":
             console.print(f"[dim]Run this yourself:[/dim] incus exec {name} -- bash")
-        elif action == 3:
+        elif key == "stop":
+            if provisioning_status(name) == "installing":
+                if not Confirm.ask(
+                    f"'{name}' may still be mid-install — stopping now could leave it "
+                    f"half-installed. Stop anyway?",
+                    default=False,
+                ):
+                    return
+            console.print(f"[dim]Stopping '{name}'...[/dim]")
+            ok, out = stop_container(name)
+            console.print("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red]\n{out}")
+        elif key == "start":
+            console.print(f"[dim]Starting '{name}'...[/dim]")
+            ok, out = start_container(name)
+            console.print("[green]Started.[/green]" if ok else f"[red]Failed:[/red]\n{out}")
+        elif key == "destroy":
             _destroy(console, name)
     else:
         console.print(f"\n[bold]{name}[/bold] — not provisioned yet (spec only)")
