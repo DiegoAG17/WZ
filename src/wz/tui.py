@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import yaml
 from collections import deque
 from datetime import datetime
 
@@ -11,6 +12,7 @@ from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
 
+from wz.agents import list_existing_agent_specs
 from wz.environments import list_existing_specs
 from wz.provision import (
     check_container_connectivity,
@@ -19,7 +21,13 @@ from wz.provision import (
     get_container_memory_gb,
     get_ip,
 )
-from wz.screens import CreateEnvironmentScreen, EnvironmentsScreen, HealthcheckScreen, VersionsScreen
+from wz.screens import (
+    AddAgentScreen,
+    CreateEnvironmentScreen,
+    EnvironmentsScreen,
+    HealthcheckScreen,
+    VersionsScreen,
+)
 
 MENU_ITEMS = [
     ("Create environment", "create"),
@@ -205,9 +213,26 @@ class EnvironmentsPanel(Static):
                     lines.append(f"[yellow]●[/yellow] {name}  [dim](stopped)[/dim]")
             else:
                 lines.append(f"[dim]○ {name}  (spec only)[/dim]")
+
         lines.append("")
         lines.append("[bold]agents[/bold]")
-        lines.append("[dim](not built yet)[/dim]")
+        agent_specs = list_existing_agent_specs()
+        if not agent_specs:
+            lines.append("[dim](none yet)[/dim]")
+        for path in agent_specs:
+            name = path.stem
+            try:
+                target = yaml.safe_load(path.read_text()).get("environment", "?")
+            except Exception:
+                target = "?"
+            if container_exists(name):
+                state = container_state(name)
+                if state == "RUNNING":
+                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]  [dim]→ {target}[/dim]")
+                else:
+                    lines.append(f"[yellow]●[/yellow] {name}  [dim](stopped, → {target})[/dim]")
+            else:
+                lines.append(f"[dim]○ {name}  (spec only, → {target})[/dim]")
         self.update("\n".join(lines))
 
 
@@ -320,6 +345,8 @@ class DashboardScreen(Screen):
             self.app.push_screen(CreateEnvironmentScreen())
         elif action == "manage":
             self.app.push_screen(EnvironmentsScreen())
+        elif action == "agents":
+            self.app.push_screen(AddAgentScreen())
         elif action == "healthcheck":
             self.app.push_screen(HealthcheckScreen())
         elif action == "check_versions":

@@ -22,7 +22,17 @@ from textual.widgets import (
     RadioSet,
     Static,
 )
+from textual.widgets.option_list import Option
 
+from wz.agents import (
+    AGENT_DISTROS,
+    agent_version_allowed,
+    agent_provisioning_status,
+    list_existing_agent_specs,
+    retry_agent_provisioning,
+    start_agent_provisioning,
+    write_agent_spec,
+)
 from wz.environments import (
     ENV_DIR,
     WAZUH_PASSWORD_SYMBOLS,
@@ -363,45 +373,73 @@ class CreateEnvironmentScreen(Screen):
 
 
 class EnvironmentsScreen(Screen):
+    """Lists both environments and agents — one place to manage everything
+    that's actually a container, rather than splitting agent management into
+    a separate top-level menu item that doesn't exist."""
+
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
     CSS = """
     #env_list {
-        height: 14;
+        height: 18;
     }
     """
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Static("[bold]Environments[/bold] — select one")
+        yield Static("[bold]Environments & agents[/bold] — select one")
         yield OptionList(id="env_list")
         yield Footer()
 
     def on_mount(self) -> None:
         self.refresh_list()
 
+    def _label_for(self, path: Path) -> str:
+        name = path.stem
+        if container_exists(name):
+            state = container_state(name)
+            color = "green" if state == "RUNNING" else "yellow"
+            return f"{name}   [{color}]{state.lower()}[/{color}]"
+        return f"{name}   [dim]spec only[/dim]"
+
     def refresh_list(self) -> None:
         opts = self.query_one("#env_list", OptionList)
         opts.clear_options()
-        self._specs = list_existing_specs()
-        if not self._specs:
-            opts.add_option("(no environments yet — use Create environment)")
+        env_specs = list_existing_specs()
+        agent_specs = list_existing_agent_specs()
+        self._items: list[tuple[str, Path]] = [("env", p) for p in env_specs] + [
+            ("agent", p) for p in agent_specs
+        ]
+        if not self._items:
+            opts.add_option(Option("(nothing yet — use Create environment or Add agents)", disabled=True))
             return
-        for path in self._specs:
-            name = path.stem
-            if container_exists(name):
-                state = container_state(name)
-                color = "green" if state == "RUNNING" else "yellow"
-                opts.add_option(f"{name}   [{color}]{state.lower()}[/{color}]")
-            else:
-                opts.add_option(f"{name}   [dim]spec only[/dim]")
-        opts.highlighted = 0
+
+        idx = 0
+        if env_specs:
+            opts.add_option(Option("-- environments --", disabled=True))
+            for path in env_specs:
+                opts.add_option(Option(self._label_for(path), id=f"item-{idx}"))
+                idx += 1
+        if agent_specs:
+            opts.add_option(Option("-- agents --", disabled=True))
+            for path in agent_specs:
+                opts.add_option(Option(self._label_for(path), id=f"item-{idx}"))
+                idx += 1
+
+        for i in range(opts.option_count):
+            if not opts.get_option_at_index(i).disabled:
+                opts.highlighted = i
+                break
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if not self._specs:
+        if event.option_id is None:
             return
-        path = self._specs[event.option_index]
-        self.app.push_screen(EnvironmentDetailScreen(path))
+        idx = int(event.option_id.removeprefix("item-"))
+        kind, path = self._items[idx]
+        if kind == "env":
+            self.app.push_screen(EnvironmentDetailScreen(path))
+        else:
+            self.app.push_screen(AgentDetailScreen(path))
 
 
 class EnvironmentDetailScreen(Screen):
@@ -550,6 +588,280 @@ class EnvironmentDetailScreen(Screen):
 
             self.app.push_screen(
                 ConfirmScreen(f"Destroy '{self.env_name}'? This deletes the container and all its data."), do_destroy
+            )
+
+
+# ---------------------------------------------------------------------------
+# Add agents
+# ---------------------------------------------------------------------------
+
+
+def _running_environments() -> list[dict]:
+    """Environments that are actually up — agents need a live manager to
+    enroll against, so only these are offered."""
+    result = []
+    for path in list_existing_specs():
+        name = path.stem
+        if container_exists(name) and container_state(name) == "RUNNING":
+            spec = yaml.safe_load(path.read_text())
+            result.append(spec)
+    return result
+
+
+class AddAgentScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    .hidden {
+        display: none;
+    }
+    RadioSet {
+        height: auto;
+        max-height: 12;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with VerticalScroll():
+            self._environments = _running_environments()
+            if not self._environments:
+                yield Static(
+                    "[yellow]No running environments to enroll against — start one from "
+                    "'Manage existing environments' first.[/yellow]",
+                    id="no_env_warning",
+                )
+                yield Footer()
+                return
+
+            yield Static("[bold]Agent name[/bold]")
+            yield Input(placeholder="e.g. web-server-1", id="name_input")
+
+            yield Static("[bold]Operating system[/bold]")
+            with RadioSet(id="distro_choice"):
+                for label, _image, _family in AGENT_DISTROS:
+                    yield RadioButton(label, value=True)
+
+            yield Static("[bold]Connect to which environment?[/bold]")
+            with RadioSet(id="env_choice"):
+                for spec in self._environments:
+                    yield RadioButton(f"{spec['name']}  (Wazuh {spec['version']})", value=True)
+
+            yield Static("[bold]Agent version[/bold]")
+            with RadioSet(id="version_mode"):
+                yield RadioButton("Match the environment's version", value=True)
+                yield RadioButton("Choose a different version")
+            yield Static(id="version_custom_label", classes="hidden")
+            with RadioSet(id="version_custom_choice", classes="hidden"):
+                for ver, note in load_versions():
+                    yield RadioButton(f"{ver}" + (f"  ({note})" if note else ""), value=True)
+
+            yield Static(id="agent_status")
+            yield Button("Create && Deploy", id="agent_submit", variant="success")
+        yield Footer()
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        if event.radio_set.id == "version_mode":
+            show_custom = event.index == 1
+            self.query_one("#version_custom_label", Static).display = show_custom
+            self.query_one("#version_custom_choice", RadioSet).display = show_custom
+            if show_custom:
+                self.query_one("#version_custom_label", Static).update("[bold]Pick a version[/bold]")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "agent_submit":
+            self._submit()
+
+    def _submit(self) -> None:
+        status = self.query_one("#agent_status", Static)
+        name = self.query_one("#name_input", Input).value.strip()
+        if not name:
+            status.update("[red]Agent name is required.[/red]")
+            return
+
+        distro_set = self.query_one("#distro_choice", RadioSet)
+        if distro_set.pressed_index is None:
+            status.update("[red]Pick an operating system.[/red]")
+            return
+        distro_label, image, pkg_family = AGENT_DISTROS[distro_set.pressed_index]
+
+        env_set = self.query_one("#env_choice", RadioSet)
+        if env_set.pressed_index is None:
+            status.update("[red]Pick an environment to connect to.[/red]")
+            return
+        environment_spec = self._environments[env_set.pressed_index]
+        environment_name = environment_spec["name"]
+        manager_version = environment_spec["version"]
+
+        version_mode = self.query_one("#version_mode", RadioSet)
+        if version_mode.pressed_index == 1:
+            custom_set = self.query_one("#version_custom_choice", RadioSet)
+            versions = load_versions()
+            if custom_set.pressed_index is None:
+                status.update("[red]Pick an agent version.[/red]")
+                return
+            version = versions[custom_set.pressed_index][0]
+            if not agent_version_allowed(version, manager_version):
+                status.update(
+                    f"[red]Agent version {version} is newer than the manager's {manager_version} — "
+                    f"Wazuh doesn't support that. Pick an equal or older version.[/red]"
+                )
+                return
+        else:
+            version = manager_version
+
+        spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version)
+        spec = yaml.safe_load(spec_path.read_text())
+        self.app.log_activity(f"Created agent '{name}' ({distro_label}) for '{environment_name}'")
+        status.update(f"[dim]Spec saved: {spec_path}. Launching...[/dim]")
+        self.app.refresh()
+        ok = start_agent_provisioning(_DummyConsole(status), spec)
+        if ok:
+            self.app.log_activity(f"Provisioning agent '{name}'")
+
+
+class AgentDetailScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #agent_actions {
+        height: 8;
+    }
+    """
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path
+        self.spec = yaml.safe_load(path.read_text())
+        self.agent_name = self.spec["name"]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(id="agent_title")
+        yield OptionList(id="agent_actions")
+        yield Static(id="agent_detail_status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_actions()
+
+    def refresh_actions(self) -> None:
+        exists = container_exists(self.agent_name)
+        state = container_state(self.agent_name) if exists else "SPEC ONLY"
+        distro = self.spec.get("distro_label", "?")
+        env = self.spec.get("environment", "?")
+        self.query_one("#agent_title", Static).update(
+            f"[bold]{self.agent_name}[/bold]  ({state.lower()})  —  {distro} → {env}"
+        )
+
+        self._actions: list[tuple[str, str]] = []
+        if exists and state == "RUNNING":
+            self._actions.append(("Check install status", "status"))
+            self._actions.append(("View install log (live, Ctrl+C to stop)", "log"))
+            if agent_provisioning_status(self.agent_name).startswith("failed"):
+                self._actions.append(("Retry install", "retry"))
+            self._actions.append(("Shell in", "shell"))
+            self._actions.append(("Stop", "stop"))
+            self._actions.append(("Destroy", "destroy"))
+        elif exists:
+            self._actions.append(("Start", "start"))
+            self._actions.append(("Destroy", "destroy"))
+        else:
+            self._actions.append(("Retry provisioning", "provision"))
+            self._actions.append(("Delete spec", "delete_spec"))
+
+        opts = self.query_one("#agent_actions", OptionList)
+        opts.clear_options()
+        for label, _ in self._actions:
+            opts.add_option(label)
+        opts.highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        _, action = self._actions[event.option_index]
+        self.run_action_for(action)
+
+    def run_action_for(self, action: str) -> None:
+        status = self.query_one("#agent_detail_status", Static)
+
+        if action == "status":
+            result = agent_provisioning_status(self.agent_name)
+            ip = get_ip(self.agent_name)
+            ip_note = f"  (IP: {ip})" if ip else ""
+            if result == "done":
+                status.update(f"[green]Installed and enrolled.[/green]{ip_note}")
+            elif result == "installing":
+                status.update(f"[yellow]Still installing...[/yellow]{ip_note}")
+            elif result.startswith("failed"):
+                status.update(f"[red]Install failed ({result.split(':', 1)[1]} step)[/red]{ip_note}")
+            else:
+                status.update(f"[yellow]{result}[/yellow]{ip_note}")
+
+        elif action == "log":
+            with self.app.suspend():
+                print(f"\nFollowing /root/provision.log on '{self.agent_name}' — Ctrl+C to stop.\n")
+                follow_provision_log(self.agent_name)
+            self.refresh_actions()
+
+        elif action == "shell":
+            with self.app.suspend():
+                print(f"\nOpening a shell in '{self.agent_name}' — type 'exit' or Ctrl+D to return.\n")
+                subprocess.run(["incus", "exec", self.agent_name, "--", "bash"])
+            self.refresh_actions()
+
+        elif action == "retry" or action == "provision":
+            status.update("[dim]Retrying...[/dim]")
+            self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")
+            if action == "provision":
+                start_agent_provisioning(_DummyConsole(status), self.spec)
+            else:
+                retry_agent_provisioning(_DummyConsole(status), self.spec)
+            self.refresh_actions()
+
+        elif action == "start":
+            ok, out = start_container(self.agent_name)
+            status.update("[green]Started.[/green]" if ok else f"[red]Failed:[/red] {out}")
+            self.app.log_activity(f"Started agent '{self.agent_name}'" if ok else f"Failed to start agent '{self.agent_name}'")
+            self.refresh_actions()
+
+        elif action == "stop":
+            def do_stop(confirmed: bool) -> None:
+                if not confirmed:
+                    return
+                ok, out = stop_container(self.agent_name)
+                status.update("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                self.app.log_activity(f"Stopped agent '{self.agent_name}'" if ok else f"Failed to stop agent '{self.agent_name}'")
+                self.refresh_actions()
+
+            if agent_provisioning_status(self.agent_name) == "installing":
+                self.app.push_screen(
+                    ConfirmScreen(f"'{self.agent_name}' may still be mid-install — stop anyway?"), do_stop
+                )
+            else:
+                do_stop(True)
+
+        elif action == "delete_spec":
+            def do_delete(confirmed: bool) -> None:
+                if confirmed:
+                    self.path.unlink()
+                    self.app.log_activity(f"Deleted spec for agent '{self.agent_name}'")
+                    self.app.pop_screen()
+
+            self.app.push_screen(ConfirmScreen(f"Delete the spec for '{self.agent_name}'?"), do_delete)
+
+        elif action == "destroy":
+            def do_destroy(confirmed: bool) -> None:
+                if not confirmed:
+                    return
+                p = subprocess.run(["incus", "delete", self.agent_name, "--force"], capture_output=True, text=True)
+                if p.returncode == 0:
+                    status.update(f"[green]Destroyed '{self.agent_name}'.[/green]")
+                    self.app.log_activity(f"Destroyed agent '{self.agent_name}'")
+                    self.refresh_actions()
+                else:
+                    status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
+
+            self.app.push_screen(
+                ConfirmScreen(f"Destroy '{self.agent_name}'? This deletes the container and all its data."), do_destroy
             )
 
 
