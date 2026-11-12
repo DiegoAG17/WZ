@@ -62,7 +62,7 @@ def _render_script(version: str, admin_password: str | None) -> str:
     return script
 
 
-def _host(cmd: list[str], timeout: int = 60) -> tuple[int, str]:
+def host_run(cmd: list[str], timeout: int = 60) -> tuple[int, str]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return p.returncode, (p.stdout + p.stderr)
@@ -73,7 +73,7 @@ def _host(cmd: list[str], timeout: int = 60) -> tuple[int, str]:
 def get_bridge_network() -> ipaddress.IPv4Interface | None:
     """The bridge's own address/subnet, e.g. 10.154.221.1/24 — .ip is the
     gateway (never assignable to a container), .network is the full subnet."""
-    rc, out = _host(["incus", "network", "get", BRIDGE_NAME, "ipv4.address"])
+    rc, out = host_run(["incus", "network", "get", BRIDGE_NAME, "ipv4.address"])
     if rc != 0 or not out.strip():
         return None
     try:
@@ -89,13 +89,13 @@ def check_container_connectivity(timeout: int = 4) -> str:
     point is whether the Incus bridge's NAT/forwarding path works, which is
     exactly what broke repeatedly during setup (firewalld policy, Docker's
     iptables state, etc.)."""
-    rc, out = _host(["incus", "list", "-f", "csv", "-c", "ns"])
+    rc, out = host_run(["incus", "list", "-f", "csv", "-c", "ns"])
     if rc != 0:
         return "unknown"
     running = [line.split(",")[0] for line in out.strip().splitlines() if line.endswith(",RUNNING")]
     if not running:
         return "unknown"
-    rc, _ = _host(
+    rc, _ = host_run(
         ["incus", "exec", running[0], "--", "curl", "-s", "-o", "/dev/null", "--max-time", str(timeout), "https://github.com"],
         timeout=timeout + 3,
     )
@@ -106,12 +106,12 @@ def hostname_resolution_configured() -> bool:
     """Whether the host is set up to resolve container names (e.g. 'wazuh')
     via incusbr0's own dnsmasq — a one-time host-level DNS setup, independent
     of any single environment."""
-    rc, out = _host(["resolvectl", "domain", BRIDGE_NAME])
+    rc, out = host_run(["resolvectl", "domain", BRIDGE_NAME])
     return rc == 0 and "~incus" in out
 
 
 def get_container_memory_gb(name: str) -> float | None:
-    rc, out = _host(["incus", "info", name])
+    rc, out = host_run(["incus", "info", name])
     if rc != 0:
         return None
     m = re.search(r"Memory \(current\):\s*([\d.]+)\s*(G|M)iB", out)
@@ -122,13 +122,13 @@ def get_container_memory_gb(name: str) -> float | None:
 
 
 def container_exists(name: str) -> bool:
-    rc, out = _host(["incus", "list", name, "-f", "csv", "-c", "n"])
+    rc, out = host_run(["incus", "list", name, "-f", "csv", "-c", "n"])
     return rc == 0 and name in out.split()
 
 
 def container_state(name: str) -> str:
     """Returns 'RUNNING', 'STOPPED', or 'UNKNOWN' (the container's power state)."""
-    rc, out = _host(["incus", "list", name, "-f", "csv", "-c", "s"])
+    rc, out = host_run(["incus", "list", name, "-f", "csv", "-c", "s"])
     state = out.strip()
     if rc == 0 and state:
         return state.upper()
@@ -136,12 +136,12 @@ def container_state(name: str) -> str:
 
 
 def start_container(name: str) -> tuple[bool, str]:
-    rc, out = _host(["incus", "start", name], timeout=60)
+    rc, out = host_run(["incus", "start", name], timeout=60)
     return rc == 0, out
 
 
 def stop_container(name: str) -> tuple[bool, str]:
-    rc, out = _host(["incus", "stop", name], timeout=60)
+    rc, out = host_run(["incus", "stop", name], timeout=60)
     return rc == 0, out
 
 
@@ -152,7 +152,7 @@ def _wait_for_network(console: Console, name: str, timeout: int = 60) -> bool:
     console.print("[dim]Waiting for the container's network to come up...[/dim]")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        rc, _ = _host(["incus", "exec", name, "--", "getent", "hosts", "github.com"], timeout=10)
+        rc, _ = host_run(["incus", "exec", name, "--", "getent", "hosts", "github.com"], timeout=10)
         if rc == 0:
             return True
         time.sleep(2)
@@ -163,7 +163,7 @@ def extract_installer_password(name: str) -> str | None:
     """Wazuh's own installer prints its auto-generated admin password once, in its
     final summary block ('User: admin\\n    Password: <value>'). Only present when
     we didn't override it ourselves — used to surface it back to the user."""
-    rc, out = _host(["incus", "exec", name, "--", "cat", "/root/provision.log"])
+    rc, out = host_run(["incus", "exec", name, "--", "cat", "/root/provision.log"])
     if rc != 0:
         return None
     m = re.search(r"Password:\s*(\S+)", out)
@@ -171,7 +171,7 @@ def extract_installer_password(name: str) -> str | None:
 
 
 def get_ip(name: str) -> str | None:
-    rc, out = _host(["incus", "list", name, "-f", "json"])
+    rc, out = host_run(["incus", "list", name, "-f", "json"])
     if rc != 0:
         return None
     try:
@@ -197,7 +197,7 @@ def launch_container(console: Console, image: str, name: str, static_ip: str | N
         console.print(f"\n[bold]Launching container '{name}' ({image}) with static IP {static_ip}...[/bold]")
     else:
         console.print(f"\n[bold]Launching container '{name}' ({image})...[/bold]")
-    rc, out = _host(launch_cmd, timeout=120)
+    rc, out = host_run(launch_cmd, timeout=120)
     if rc != 0:
         console.print(f"[red]Failed to launch container:[/red]\n{out}")
         return False
@@ -217,13 +217,13 @@ def push_and_run_script(console: Console, name: str, script_text: str, start_mes
         f.write(script_text)
         local_path = f.name
 
-    rc, out = _host(["incus", "file", "push", local_path, f"{name}/root/provision.sh"])
+    rc, out = host_run(["incus", "file", "push", local_path, f"{name}/root/provision.sh"])
     Path(local_path).unlink(missing_ok=True)
     if rc != 0:
         console.print(f"[red]Failed to push the provisioning script:[/red]\n{out}")
         return False
 
-    rc, out = _host([
+    rc, out = host_run([
         "incus", "exec", name, "--",
         "bash", "-c",
         "chmod +x /root/provision.sh && nohup bash /root/provision.sh > /root/provision.log 2>&1 & echo launched",
@@ -276,7 +276,7 @@ def provisioning_status(name: str) -> str:
     Named 'installing' rather than 'running' on purpose: 'running' is also the
     container's power state (see container_state()), and the two are easy to
     confuse — this is specifically about the Wazuh install script's progress."""
-    rc, out = _host(["incus", "exec", name, "--", "tail", "-n", "30", "/root/provision.log"])
+    rc, out = host_run(["incus", "exec", name, "--", "tail", "-n", "30", "/root/provision.log"])
     if rc != 0:
         return "unknown"
     if "WZ_DONE" in out:
@@ -288,7 +288,7 @@ def provisioning_status(name: str) -> str:
 
 
 def tail_provision_log(name: str, lines: int = 20) -> str:
-    rc, out = _host(["incus", "exec", name, "--", "tail", "-n", str(lines), "/root/provision.log"])
+    rc, out = host_run(["incus", "exec", name, "--", "tail", "-n", str(lines), "/root/provision.log"])
     return out if rc == 0 else "(log not available yet)"
 
 
