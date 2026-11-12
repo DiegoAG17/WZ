@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wz"
+version = "0.1.0"
+description = "Lightweight Wazuh lab environments on Incus"
+requires-python = ">=3.10"
+dependencies = [
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+[project.scripts]
+wz = "wz.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wz"]
