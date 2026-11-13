@@ -4,6 +4,7 @@ import ipaddress
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -495,3 +496,45 @@ def follow_provision_log(name: str) -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+# Tried in order; first binary found in PATH wins. Each builder gets the full
+# shell command (already quoted) and a title, and returns the argv to spawn.
+# Confirmed directly on this host: Fedora Workstation's default terminal is
+# now Ptyxis (not gnome-terminal), and its '--tab' opens a new tab in the
+# existing window rather than a whole new window -- exactly what was asked
+# for. The rest are kept for portability (colleagues' machines), not tested
+# here since none of them are actually installed on this one.
+EXTERNAL_TERMINAL_BUILDERS = [
+    ("ptyxis", lambda cmd, title: ["ptyxis", "--tab", "--title", title, "-x", cmd]),
+    ("gnome-terminal", lambda cmd, title: ["gnome-terminal", "--tab", "--title", title, "--", "bash", "-c", cmd]),
+    ("konsole", lambda cmd, title: ["konsole", "--new-tab", "-p", f"tabtitle={title}", "-e", "bash", "-c", cmd]),
+    ("kitty", lambda cmd, title: ["kitty", "-T", title, "bash", "-c", cmd]),
+    ("alacritty", lambda cmd, title: ["alacritty", "-T", title, "-e", "bash", "-c", cmd]),
+    ("xterm", lambda cmd, title: ["xterm", "-T", title, "-e", "bash", "-c", cmd]),
+]
+
+
+def launch_shell_in_new_terminal(name: str) -> tuple[bool, str]:
+    """Opens 'incus exec <name> -- bash' in a new tab/window of whichever
+    supported terminal emulator is actually installed, fully detached from
+    wz (start_new_session=True) so it keeps running independently of this
+    process and isn't killed if wz exits."""
+    shell_cmd = f"incus exec {shlex.quote(name)} -- bash"
+    title = f"wz: {name}"
+    for binary, build_args in EXTERNAL_TERMINAL_BUILDERS:
+        if not shutil.which(binary):
+            continue
+        try:
+            subprocess.Popen(
+                build_args(shell_cmd, title),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as e:
+            return False, f"Failed to launch {binary}: {e}"
+        return True, f"Opened '{name}' in a new {binary} tab."
+    tried = ", ".join(b for b, _ in EXTERNAL_TERMINAL_BUILDERS)
+    return False, f"No supported terminal emulator found (tried: {tried})."

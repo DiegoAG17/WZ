@@ -6,6 +6,7 @@ import string
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 import yaml
 from textual.app import ComposeResult
@@ -53,6 +54,7 @@ from wz.provision import (
     follow_provision_log,
     get_bridge_network,
     get_ip,
+    launch_shell_in_new_terminal,
     parse_custom_memory,
     provisioning_status,
     retry_provisioning,
@@ -140,6 +142,66 @@ class ConfirmScreen(ModalScreen[bool]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "confirm")
+
+
+class ShellModeScreen(ModalScreen[str | None]):
+    """Asks how to connect: dismisses with 'inapp', 'external', or None
+    (cancelled). Shared by ConnectScreen and the environment/agent detail
+    screens' 'Shell in' action, so the choice is offered consistently
+    everywhere a shell can be opened."""
+
+    CSS = """
+    ShellModeScreen {
+        align: center middle;
+    }
+    #mode_box {
+        width: 56;
+        height: auto;
+        border: round $warning;
+        padding: 1 2;
+        background: $surface;
+    }
+    #mode_buttons {
+        height: auto;
+        align: right middle;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.shell_name = name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="mode_box"):
+            yield Static(f"[bold]Connect to '{self.shell_name}'[/bold] — how?")
+            with Horizontal(id="mode_buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("New terminal tab", id="external")
+                yield Button("In-app terminal", id="inapp", variant="success")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None if event.button.id == "cancel" else event.button.id)
+
+
+def start_shell(screen: Screen, name: str, on_return: Callable[[], None] | None = None) -> None:
+    """Shared entry point for 'connect to a shell' from anywhere in the app
+    -- shows the mode choice, then either pushes ShellScreen (in-app, calling
+    on_return once it's popped) or launches a detached external terminal
+    (nothing to return to within wz, so on_return doesn't apply), notifying
+    the result either way."""
+
+    def handle_mode(mode: str | None) -> None:
+        if mode == "inapp":
+            if on_return is not None:
+                screen.app.push_screen(ShellScreen(name), callback=lambda _: on_return())
+            else:
+                screen.app.push_screen(ShellScreen(name))
+        elif mode == "external":
+            ok, message = launch_shell_in_new_terminal(name)
+            screen.notify(message, severity="information" if ok else "error")
+
+    screen.app.push_screen(ShellModeScreen(name), handle_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -355,7 +417,7 @@ class ConnectScreen(Screen):
         if event.option_id is None:
             return
         name = event.option_id.removeprefix("shell-")
-        self.app.push_screen(ShellScreen(name))
+        start_shell(self, name)
 
 
 # ---------------------------------------------------------------------------
@@ -804,7 +866,7 @@ class EnvironmentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "shell":
-            self.app.push_screen(ShellScreen(self.env_name), callback=lambda _: self.refresh_actions())
+            start_shell(self, self.env_name, on_return=self.refresh_actions)
 
         elif action == "retry":
             self.app.log_activity(f"Retrying install on '{self.env_name}'")
@@ -1155,7 +1217,7 @@ class AgentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "shell":
-            self.app.push_screen(ShellScreen(self.agent_name), callback=lambda _: self.refresh_actions())
+            start_shell(self, self.agent_name, on_return=self.refresh_actions)
 
         elif action == "retry" or action == "provision":
             self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")
