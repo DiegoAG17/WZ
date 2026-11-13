@@ -479,6 +479,15 @@ def delete_golden_image(version: str, pkg_family: str) -> None:
     golden_image_path(version, pkg_family).unlink(missing_ok=True)
 
 
+def golden_build_container_name(version: str, pkg_family: str) -> str:
+    """Shared with the UI (which needs to know this name to offer 'View live
+    log' while a build is running, pointed at the same throwaway container's
+    /root/provision.log via the existing LogScreen) -- a single source of
+    truth instead of duplicating the naming formula in two places."""
+    archive_type = "deb" if pkg_family == "apt" else "rpm"
+    return f"wz-golden-build-{version.replace('.', '-')}-{archive_type}"
+
+
 def prepare_golden_image(console: Console, version: str, pkg_family: str) -> bool:
     """Pre-downloads Wazuh's own official offline-install bundle (every
     manager/indexer/dashboard/filebeat package for this exact version) once,
@@ -495,7 +504,7 @@ def prepare_golden_image(console: Console, version: str, pkg_family: str) -> boo
     # the architecture') -- deb packages use the Debian arch name, rpm
     # packages use the RPM one, standard convention for each format.
     download_arch = "amd64" if archive_type == "deb" else "x86_64"
-    build_name = f"wz-golden-build-{version.replace('.', '-')}-{archive_type}"
+    build_name = golden_build_container_name(version, pkg_family)
 
     if container_exists(build_name):
         host_run(["incus", "delete", build_name, "--force"], timeout=30)

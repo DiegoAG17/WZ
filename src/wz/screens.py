@@ -57,6 +57,7 @@ from wz.provision import (
     extract_installer_password,
     get_bridge_network,
     get_ip,
+    golden_build_container_name,
     golden_image_exists,
     launch_shell_in_new_terminal,
     list_golden_images,
@@ -321,6 +322,16 @@ class GoldenImagesScreen(Screen):
     }
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        # Set while a build is actually running, to whatever throwaway
+        # container name it's using -- lets 'View live log' reuse the same
+        # LogScreen environments/agents already have, tailing that
+        # container's /root/provision.log directly. Cleared once the build
+        # finishes, since the container is deleted by then and there's
+        # nothing left to tail.
+        self._building_name: str | None = None
+
     def compose(self) -> ComposeResult:
         yield Header(icon="")
         yield Static(
@@ -337,13 +348,16 @@ class GoldenImagesScreen(Screen):
         with RadioSet(id="golden_family_choice"):
             yield RadioButton("deb — Ubuntu / Debian", value=True)
             yield RadioButton("rpm — Rocky / AlmaLinux / CentOS Stream / Amazon Linux / openSUSE")
-        yield Button("Prepare", id="golden_prepare", variant="success")
+        with Horizontal(id="golden_buttons"):
+            yield Button("Prepare", id="golden_prepare", variant="success")
+            yield Button("View live log", id="golden_view_log")
         yield LoadingIndicator(id="golden_spinner")
         yield Static(id="golden_status")
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one("#golden_spinner", LoadingIndicator).display = False
+        self.query_one("#golden_view_log", Button).display = False
         self.refresh_list()
 
     def refresh_list(self) -> None:
@@ -381,6 +395,8 @@ class GoldenImagesScreen(Screen):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "golden_prepare":
             self._submit()
+        elif event.button.id == "golden_view_log" and self._building_name:
+            self.app.push_screen(LogScreen(self._building_name))
 
     def _submit(self) -> None:
         status = self.query_one("#golden_status", Static)
@@ -404,9 +420,14 @@ class GoldenImagesScreen(Screen):
 
         spinner = self.query_one("#golden_spinner", LoadingIndicator)
         prepare_btn = self.query_one("#golden_prepare", Button)
+        view_log_btn = self.query_one("#golden_view_log", Button)
+        self._building_name = golden_build_container_name(version, pkg_family)
+        view_log_btn.display = True
         self.app.log_activity(f"Preparing golden image for Wazuh {version} ({archive_type})")
 
         def apply_result(ok: bool) -> None:
+            self._building_name = None
+            view_log_btn.display = False
             if ok:
                 self.app.log_activity(f"Golden image ready for Wazuh {version} ({archive_type})")
                 self.refresh_list()
@@ -416,7 +437,8 @@ class GoldenImagesScreen(Screen):
             lambda: prepare_golden_image(_DummyConsole(status), version, pkg_family),
             apply_result,
             f"Downloading the {archive_type} offline bundle for Wazuh {version} — this can take a few minutes "
-            f"depending on connection speed, but only needs to happen once.",
+            f"depending on connection speed, but only needs to happen once. Use 'View live log' to follow "
+            f"progress.",
             disable=(prepare_btn,),
         )
 
