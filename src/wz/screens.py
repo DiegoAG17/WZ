@@ -245,9 +245,23 @@ class ShellScreen(Screen):
     binding so it reaches us even though the focused Terminal would otherwise
     consume every key (including plain Escape, which a shell or an editor
     running inside it legitimately needs) -- verified directly that a
-    priority binding still fires while the Terminal has focus."""
+    priority binding still fires while the Terminal has focus.
 
-    BINDINGS = [Binding("f10", "app.pop_screen", "Back", priority=True)]
+    Copy is the same story: Textual's normal drag-to-select + ctrl+c flow
+    (Screen.action_copy_text, built on OSC 52) never fires here -- verified
+    directly that the focused Terminal forwards ctrl+c to the shell as
+    SIGINT even with an active selection, since it needs every key for the
+    session. ctrl+shift+c (priority) sidesteps that, matching the same
+    convention real terminal emulators use for exactly this reason. Still
+    OSC 52 under the hood, which this project already found unreliable
+    across terminals once before (the admin-password copy feature) -- this
+    is the best available option for a shell that has to stay interactive,
+    but it depends on the terminal emulator actually supporting OSC 52."""
+
+    BINDINGS = [
+        Binding("f10", "app.pop_screen", "Back", priority=True),
+        Binding("ctrl+shift+c", "screen.copy_text", "Copy selection", priority=True),
+    ]
 
     CSS = """
     ShellScreen {
@@ -268,7 +282,11 @@ class ShellScreen(Screen):
         self.shell_name = name
 
     def compose(self) -> ComposeResult:
-        yield Static(f"[bold]Shell: {self.shell_name}[/bold]  [dim](type 'exit' or press F10 to leave)[/dim]", id="shell_title")
+        yield Static(
+            f"[bold]Shell: {self.shell_name}[/bold]  [dim](F10 to leave — drag to select text, "
+            f"ctrl+shift+c to copy)[/dim]",
+            id="shell_title",
+        )
         yield Terminal(command=["incus", "exec", self.shell_name, "--", "bash"], id="shell_terminal")
         yield Footer()
 
@@ -627,7 +645,11 @@ class EnvironmentsScreen(Screen):
         name = path.stem
         if container_exists(name):
             state = container_state(name)
-            color = "green" if state == "RUNNING" else "yellow"
+            # Plain 'green' nearly matched the selected-row highlight
+            # background (#1a8033), making 'running' almost unreadable on
+            # the selected row -- #00ff41 contrasts against both that and
+            # the normal background.
+            color = "#00ff41" if state == "RUNNING" else "yellow"
             return f"{name}   [{color}]{state.lower()}[/{color}]"
         return f"{name}   [dim]spec only[/dim]"
 
