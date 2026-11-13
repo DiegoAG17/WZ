@@ -218,14 +218,23 @@ def get_container_memory_gb(name: str) -> float | None:
     return value / 1024 if m.group(2) == "M" else value
 
 
+def _exact_name_filter(name: str) -> str:
+    """'incus list <name>' matches any instance whose name CONTAINS <name> as
+    a substring, not just an exact match -- confirmed directly: 'incus list
+    Wazuh' also returned 'Wazuh5'. That silently merges two containers'
+    output into one (e.g. container_state() returning 'stopped\\nstopped'
+    for a single query). This anchored regex filter is the exact-match form."""
+    return f"name=^{re.escape(name)}$"
+
+
 def container_exists(name: str) -> bool:
-    rc, out = host_run(["incus", "list", name, "-f", "csv", "-c", "n"])
-    return rc == 0 and name in out.split()
+    rc, out = host_run(["incus", "list", _exact_name_filter(name), "-f", "csv", "-c", "n"])
+    return rc == 0 and out.strip() == name
 
 
 def container_state(name: str) -> str:
     """Returns 'RUNNING', 'STOPPED', or 'UNKNOWN' (the container's power state)."""
-    rc, out = host_run(["incus", "list", name, "-f", "csv", "-c", "s"])
+    rc, out = host_run(["incus", "list", _exact_name_filter(name), "-f", "csv", "-c", "s"])
     state = out.strip()
     if rc == 0 and state:
         return state.upper()
@@ -280,7 +289,7 @@ def extract_installer_password(name: str) -> str | None:
 
 
 def get_ip(name: str) -> str | None:
-    rc, out = host_run(["incus", "list", name, "-f", "json"])
+    rc, out = host_run(["incus", "list", _exact_name_filter(name), "-f", "json"])
     if rc != 0:
         return None
     try:
