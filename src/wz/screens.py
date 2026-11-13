@@ -1210,6 +1210,23 @@ def _running_environments() -> list[dict]:
     return result
 
 
+def _agent_version_unavailable_message(pkg_family: str, version: str, available: set[str]) -> str:
+    """Shared with AddAgentScreen and AgentDetailScreen's retry -- a version
+    missing from the package repo isn't something retrying can ever fix, so
+    both places need to say so the same way and point at what IS installable."""
+    newest = (
+        max(available, key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()))
+        if available else None
+    )
+    hint = f" The newest published {pkg_family} agent version is {newest}." if newest else ""
+    return (
+        f"[red]wazuh-agent {version} isn't published in the {pkg_family} repo "
+        f"(common right after a new/pre-release Wazuh version -- the server builds from source "
+        f"so it isn't limited this way, but agents install from pre-built packages). Retrying "
+        f"won't help until it's actually published.{hint}[/red]"
+    )
+
+
 class AddAgentScreen(Screen):
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
@@ -1374,18 +1391,7 @@ class AddAgentScreen(Screen):
                     f"check your connection and try again.[/red]"
                 )
             elif kind == "not_available":
-                available = payload
-                newest = (
-                    max(available, key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()))
-                    if available else None
-                )
-                hint = f" The newest published {pkg_family} agent version is {newest}." if newest else ""
-                status.update(
-                    f"[red]wazuh-agent {version} isn't published in the {pkg_family} repo yet "
-                    f"(common right after a new/pre-release Wazuh version -- the server builds from "
-                    f"source so it isn't limited this way, but agents install from pre-built "
-                    f"packages).{hint}[/red]"
-                )
+                status.update(_agent_version_unavailable_message(pkg_family, version, payload))
             else:
                 spec_path, ok = payload
                 self.app.log_activity(f"Created agent '{name}' ({distro_label}) for '{environment_name}'")
@@ -1489,17 +1495,44 @@ class AgentDetailScreen(Screen):
             start_shell(self, self.agent_name)
 
         elif action == "retry" or action == "provision":
-            self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")
+            def blocking_check_and_retry():
+                # Retrying/re-provisioning re-runs the install with whatever
+                # version is already in the spec -- if that version was never
+                # published as a real agent package (the exact failure that
+                # prompted this check), retrying is guaranteed to fail the
+                # same way again, so check before burning another install
+                # attempt instead of just re-running it blind.
+                try:
+                    available = fetch_available_agent_versions(self.spec["pkg_family"])
+                except Exception as e:
+                    return ("check_failed", str(e))
+                if self.spec["version"] not in available:
+                    return ("not_available", available)
+                if action == "provision":
+                    ok = start_agent_provisioning(_DummyConsole(status), self.spec)
+                else:
+                    ok = retry_agent_provisioning(_DummyConsole(status), self.spec)
+                return ("retried", ok)
 
-            def apply_retry(_result) -> None:
-                self.refresh_actions()
+            def apply_retry(result) -> None:
+                kind, payload = result
+                if kind == "check_failed":
+                    status.update(
+                        f"[red]Couldn't check available agent package versions ({payload}) — "
+                        f"check your connection and try again.[/red]"
+                    )
+                elif kind == "not_available":
+                    status.update(
+                        _agent_version_unavailable_message(self.spec["pkg_family"], self.spec["version"], payload)
+                    )
+                else:
+                    self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")
+                    self.refresh_actions()
 
-            blocking_fn = (
-                (lambda: start_agent_provisioning(_DummyConsole(status), self.spec))
-                if action == "provision"
-                else (lambda: retry_agent_provisioning(_DummyConsole(status), self.spec))
+            run_in_background(
+                self, status, spinner, blocking_check_and_retry,
+                apply_retry, "Checking available agent package versions...", disable=(opts,),
             )
-            run_in_background(self, status, spinner, blocking_fn, apply_retry, "Retrying...", disable=(opts,))
 
         elif action == "start":
             def apply_start(result) -> None:
@@ -1550,23 +1583,31 @@ class AgentDetailScreen(Screen):
                 if not confirmed:
                     return
 
-                def apply_destroy(p) -> None:
+                def apply_destroy(result) -> None:
+                    deregister_ok, deregister_note, p = result
                     if p.returncode == 0:
-                        status.update(f"[green]Destroyed '{self.agent_name}'.[/green]")
                         self.app.log_activity(f"Destroyed agent '{self.agent_name}'")
                         self.refresh_actions()
+                        if deregister_ok:
+                            status.update(f"[green]Destroyed '{self.agent_name}'.[/green]")
+                        else:
+                            status.update(
+                                f"[green]Destroyed '{self.agent_name}'.[/green] "
+                                f"[yellow]Couldn't deregister it from the manager: {deregister_note}[/yellow]"
+                            )
                     else:
                         status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
 
                 def blocking_destroy():
-                    # Best-effort: Wazuh never forgets an agent registration
-                    # on its own (it only notices missed heartbeats), so
-                    # destroying the container without this leaves a stale
+                    # Wazuh never forgets an agent registration on its own
+                    # (it only notices missed heartbeats), so destroying the
+                    # container without this leaves a stale
                     # Active/Disconnected entry on the manager forever.
-                    deregister_agent_from_manager(self.spec["environment"], self.agent_name)
-                    return subprocess.run(
-                        ["incus", "delete", self.agent_name, "--force"], capture_output=True, text=True
+                    deregister_ok, deregister_note = deregister_agent_from_manager(
+                        self.spec["environment"], self.agent_name
                     )
+                    p = subprocess.run(["incus", "delete", self.agent_name, "--force"], capture_output=True, text=True)
+                    return deregister_ok, deregister_note, p
 
                 run_in_background(
                     self, status, spinner,

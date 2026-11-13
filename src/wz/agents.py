@@ -196,9 +196,28 @@ def deregister_agent_from_manager(manager_name: str, agent_name: str) -> tuple[b
     Wazuh never does this on its own -- it only notices an agent stopped
     sending heartbeats, it doesn't forget the registration. No-op (returns
     True) if the manager isn't running or the agent was never actually
-    registered there -- neither is a failure worth blocking destroy over."""
+    registered there -- neither is a failure worth blocking destroy over.
+
+    Wazuh 5.x manager containers don't have this at all -- confirmed
+    directly: 5.x moved off /var/ossec entirely (now /var/wazuh-manager) and
+    dropped the legacy agent_control/manage_agents CLI tools in favor of the
+    REST API (framework/wazuh/agent.py), which needs an authenticated HTTPS
+    call, not a CLI call -- not implemented here, since no 5.x agent can
+    currently even be created (fetch_available_agent_versions confirms no
+    5.x agent package is published yet). Returns a clear, explicit reason in
+    that case rather than silently doing nothing, so this doesn't quietly
+    stop working the moment that changes."""
     if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
         return True, "manager not running — nothing to clean up there"
+
+    rc, out = host_run(["incus", "exec", manager_name, "--", "test", "-x", "/var/ossec/bin/agent_control"])
+    if rc != 0:
+        return False, (
+            f"'{manager_name}' has no /var/ossec/bin/agent_control (likely a Wazuh 5.x manager, which "
+            f"dropped the legacy CLI tools in favor of its REST API) -- deregistering agents there isn't "
+            f"implemented yet. The agent container was still destroyed; you may need to remove the stale "
+            f"entry from the dashboard manually."
+        )
 
     rc, out = host_run(["incus", "exec", manager_name, "--", "/var/ossec/bin/agent_control", "-l"])
     if rc != 0:
