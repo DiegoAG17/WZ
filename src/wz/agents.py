@@ -58,7 +58,7 @@ echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4
 apt-get update -q || { echo WZ_FAILED:apt-update2; exit 1; }
 
 echo "== installing wazuh-agent __TAG__ =="
-WAZUH_MANAGER=__MANAGER_IP__ DEBIAN_FRONTEND=noninteractive apt-get install -y -q wazuh-agent=__TAG__-* || { echo WZ_FAILED:install; exit 1; }
+WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__DEBIAN_FRONTEND=noninteractive apt-get install -y -q wazuh-agent=__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
 echo "== starting the agent =="
 systemctl daemon-reload
@@ -85,7 +85,7 @@ protect=1
 EOF
 
 echo "== installing wazuh-agent __TAG__ =="
-WAZUH_MANAGER=__MANAGER_IP__ dnf install -y wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
+WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__dnf install -y wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
 echo "== starting the agent =="
 systemctl daemon-reload
@@ -112,7 +112,7 @@ autorefresh=1
 EOF
 
 echo "== installing wazuh-agent __TAG__ =="
-WAZUH_MANAGER=__MANAGER_IP__ zypper --non-interactive --gpg-auto-import-keys install wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
+WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__zypper --non-interactive --gpg-auto-import-keys install wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
 echo "== starting the agent =="
 systemctl daemon-reload
@@ -189,6 +189,29 @@ def fetch_available_agent_versions(pkg_family: str) -> set[str]:
     return versions
 
 
+# Wazuh 5.x's wazuh-authd requires a registration password by default
+# (confirmed directly: a 4.14.10 agent got 'ERROR: Invalid password. Unable
+# to add agent' against a real Wazuh5 manager until WAZUH_REGISTRATION_PASSWORD
+# was supplied) -- the opposite of 4.x's default (<use_password>no</use_password>,
+# confirmed on a real 4.x manager). The password itself is auto-generated at
+# install time and stored on the manager, same pattern as the admin
+# dashboard password -- just at a different path per major version.
+_AUTHD_PASS_PATHS = ["/etc/wazuh-manager/authd.pass", "/var/ossec/etc/authd.pass"]
+
+
+def fetch_registration_password(manager_name: str) -> str | None:
+    """The manager's own authd enrollment password, if it has one configured.
+    Returns None if the manager doesn't require one (e.g. a 4.x manager with
+    its default <use_password>no</use_password>) or isn't running."""
+    if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
+        return None
+    for path in _AUTHD_PASS_PATHS:
+        rc, out = host_run(["incus", "exec", manager_name, "--", "cat", path])
+        if rc == 0 and out.strip():
+            return out.strip()
+    return None
+
+
 def deregister_agent_from_manager(manager_name: str, agent_name: str) -> tuple[bool, str]:
     """Removes agent_name's registration from manager_name's own agent
     database via 'manage_agents -r', so destroying/recreating an agent
@@ -245,11 +268,13 @@ def list_existing_agent_specs() -> list[Path]:
     return sorted(AGENT_DIR.glob("*.yaml"))
 
 
-def render_agent_script(pkg_family: str, version: str, manager_ip: str) -> str:
+def render_agent_script(pkg_family: str, version: str, manager_ip: str, registration_password: str | None = None) -> str:
     script = SCRIPT_BY_FAMILY[pkg_family]
     script = script.replace("__DISABLE_IPV6__", _DISABLE_IPV6)
     script = script.replace("__TAG__", version)
     script = script.replace("__MANAGER_IP__", manager_ip)
+    password_env = f"WAZUH_REGISTRATION_PASSWORD='{registration_password}' " if registration_password else ""
+    script = script.replace("__REGISTRATION_PASSWORD_ENV__", password_env)
     return script
 
 
@@ -280,7 +305,8 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
     # so if 'environment' is ever switched to DHCP (or just gets a new lease),
     # the agent keeps reconnecting instead of going stale against a dead IP.
     manager_address = f"{environment}.incus"
-    script = render_agent_script(pkg_family, version, manager_address)
+    registration_password = fetch_registration_password(environment)
+    script = render_agent_script(pkg_family, version, manager_address, registration_password)
     return push_and_run_script(
         console, name, script,
         f"Installing wazuh-agent {version}, enrolling against '{environment}' ({manager_address}). "
@@ -298,7 +324,8 @@ def retry_agent_provisioning(console: Console, spec: dict) -> bool:
         console.print(f"[red]'{environment}' isn't running right now — can't resolve its IP.[/red]")
         return False
     manager_address = f"{environment}.incus"
-    script = render_agent_script(spec["pkg_family"], spec["version"], manager_address)
+    registration_password = fetch_registration_password(environment)
+    script = render_agent_script(spec["pkg_family"], spec["version"], manager_address, registration_password)
     console.print(f"\n[bold]Retrying install on '{name}'...[/bold]")
     return push_and_run_script(
         console, name, script, f"Re-installing wazuh-agent {spec['version']} on '{name}'.",
