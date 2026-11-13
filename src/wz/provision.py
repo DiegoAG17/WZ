@@ -514,8 +514,19 @@ def follow_provision_log(name: str) -> None:
 # existing window rather than a whole new window -- exactly what was asked
 # for. The rest are kept for portability (colleagues' machines), not tested
 # here since none of them are actually installed on this one.
+#
+# Ptyxis's own '-x'/'--execute' does basic whitespace/quote tokenizing on
+# the string itself, NOT a real shell -- ';' isn't a statement separator to
+# it, so a multi-command string like 'echo a; echo b' gets torn into literal
+# tokens ('echo', 'a;', 'echo', 'b'), and it tries to exec a program named
+# "a;" ('Failed to find executable echo;' is this exact failure, confirmed
+# directly when show_password_in_new_terminal's multi-echo command hit it).
+# '--' passthrough avoids this entirely: everything after it becomes literal
+# argv with no re-tokenizing, the same way subprocess.Popen already hands
+# argv to every other builder here -- verified directly that a semicolon-
+# bearing command now actually executes end to end through this form.
 EXTERNAL_TERMINAL_BUILDERS = [
-    ("ptyxis", lambda cmd, title: ["ptyxis", "--tab", "--title", title, "-x", cmd]),
+    ("ptyxis", lambda cmd, title: ["ptyxis", "--tab", "--title", title, "--", "bash", "-c", cmd]),
     ("gnome-terminal", lambda cmd, title: ["gnome-terminal", "--tab", "--title", title, "--", "bash", "-c", cmd]),
     ("konsole", lambda cmd, title: ["konsole", "--new-tab", "-p", f"tabtitle={title}", "-e", "bash", "-c", cmd]),
     ("kitty", lambda cmd, title: ["kitty", "-T", title, "bash", "-c", cmd]),
