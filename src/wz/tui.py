@@ -719,8 +719,7 @@ class DashboardScreen(Screen):
         height: auto;
     }
     #services {
-        height: auto;
-        max-height: 10;
+        height: 1fr;
         border: round $primary;
         padding: 0 1;
     }
