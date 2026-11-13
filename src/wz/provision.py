@@ -14,6 +14,16 @@ from rich.console import Console
 INSTALLER_REPO = "wazuh/wazuh-installation-assistant"
 BRIDGE_NAME = "incusbr0"
 
+# The Wazuh installer sizes the indexer's JVM heap as a quarter of whatever
+# RAM `free -m` reports *inside the container* on an all-in-one install
+# (install_functions/indexer.sh: `ram=$(( ram_mb / 4 ))`). Without a memory
+# limit, an unprivileged container sees the full host, so every environment
+# independently grabs ~1/4 of the HOST's RAM as heap -- confirmed directly:
+# on this 30GB host that was a 7.6GB heap, ~10GB RSS for that one process
+# alone. Capping the container's own visible RAM makes that same formula
+# produce a sane lab-sized heap (1GiB here) instead.
+SERVER_MEMORY_LIMIT = "4GiB"
+
 # (label, incus image alias, package family). Shared by both environments
 # (the all-in-one server) and agents — only Wazuh-supported distros that
 # also have a real image on Incus's default `images:` remote (verified
@@ -75,7 +85,15 @@ bash builder.sh -i || { echo WZ_FAILED:build-installer; exit 1; }
 bash builder.sh -p || { echo WZ_FAILED:build-passwords-tool; exit 1; }
 
 echo "== running the all-in-one install (indexer + manager + dashboard) =="
-bash wazuh-install.sh -a -id__DEV_FLAG__ || { echo WZ_FAILED:install; exit 1; }
+# -id/--install-dependencies doesn't exist on older installer tags (confirmed:
+# 4.14.10 prints 'Unknow option: -id' and bails) -- only pass it when this
+# tag's own --help actually lists it, instead of assuming every version has it.
+if bash wazuh-install.sh --help 2>&1 | grep -qE -- '-id\b'; then
+    id_flag="-id"
+else
+    id_flag=""
+fi
+bash wazuh-install.sh -a ${id_flag}__DEV_FLAG__ || { echo WZ_FAILED:install; exit 1; }
 __PASSWORD_BLOCK__
 echo WZ_DONE
 """
@@ -249,7 +267,12 @@ def get_ip(name: str) -> str | None:
 
 
 def launch_container(
-    console: Console, image: str, name: str, static_ip: str | None = None, privileged: bool = False
+    console: Console,
+    image: str,
+    name: str,
+    static_ip: str | None = None,
+    privileged: bool = False,
+    memory_limit: str | None = None,
 ) -> bool:
     """Generic launch + network-up wait, reused by both environments and agents.
 
@@ -260,16 +283,22 @@ def launch_container(
     alone still hit 'Failed to set up mount namespacing', only
     security.privileged=true actually starts it). Agents don't run an
     indexer, so they stay unprivileged -- better isolation, no need for it.
+
+    memory_limit caps the container's own visible RAM (see SERVER_MEMORY_LIMIT
+    above for why this matters for the indexer specifically).
     """
     launch_cmd = ["incus", "launch", image, name]
     if static_ip:
         launch_cmd += ["--device", f"eth0,ipv4.address={static_ip}"]
     if privileged:
         launch_cmd += ["--config", "security.privileged=true"]
+    if memory_limit:
+        launch_cmd += ["--config", f"limits.memory={memory_limit}"]
     console.print(
         f"\n[bold]Launching container '{name}' ({image}"
         f"{f', static IP {static_ip}' if static_ip else ''}"
-        f"{', privileged' if privileged else ''})...[/bold]"
+        f"{', privileged' if privileged else ''}"
+        f"{f', memory capped at {memory_limit}' if memory_limit else ''})...[/bold]"
     )
     rc, out = host_run(launch_cmd, timeout=120)
     if rc != 0:
@@ -330,7 +359,7 @@ def start_provisioning(console: Console, spec: dict) -> bool:
     image = spec.get("image", "images:ubuntu/22.04")
     pkg_family = spec.get("pkg_family", "apt")
 
-    if not launch_container(console, image, name, static_ip, privileged=True):
+    if not launch_container(console, image, name, static_ip, privileged=True, memory_limit=SERVER_MEMORY_LIMIT):
         return False
 
     return _push_and_run_script(console, name, version, admin_password, pkg_family)
