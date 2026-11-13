@@ -155,7 +155,15 @@ echo "== running the all-in-one install (indexer + manager + dashboard) =="
 # -id/--install-dependencies doesn't exist on older installer tags (confirmed:
 # 4.14.10 prints 'Unknow option: -id' and bails) -- only pass it when this
 # tag's own --help actually lists it, instead of assuming every version has it.
-if bash wazuh-install.sh --help 2>&1 | grep -qE -- '-id,'; then
+# wazuh-install.sh --help's own exit code is flaky (confirmed directly: same
+# complete 74-line output every time, but the exit code varies run to run) --
+# under 'set -o pipefail' that flakiness leaks into the if-pipeline's result
+# regardless of whether grep actually matched, making -id detection succeed
+# only ~1/3 of the time. Capturing the text first and grepping that (with the
+# capture's own exit code explicitly discarded via '|| true') decouples
+# detection from that flaky exit code entirely -- verified 20/20 reliable.
+help_text=$(bash wazuh-install.sh --help 2>&1) || true
+if echo "${help_text}" | grep -qE -- '-id,'; then
     id_flag="-id"
 else
     id_flag=""
