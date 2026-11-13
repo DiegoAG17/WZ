@@ -44,10 +44,10 @@ MENU_ITEMS = [
 
 LOGO_TAGLINE = "Wazuh lab environments on Incus — lightweight, fast, disposable."
 
-_LOGO_ART = r""" ██╗    ██╗███████╗
+_LOGO_ART = """ ██╗    ██╗███████╗
  ██║    ██║╚══███╔╝
- ██║ ██ ██║  ███╔╝
- ██║██████║ ███╔╝
+ ██║ ██ ██║  ███╔╝ 
+ ██║██████║ ███╔╝  
  ╚███╔███╔╝███████╗
   ╚══╝╚══╝ ╚══════╝"""
 
