@@ -212,17 +212,22 @@ class EnvironmentsPanel(Static):
             lines.append("[dim](none yet)[/dim]")
         for path in specs:
             name = path.stem
+            try:
+                spec = yaml.safe_load(path.read_text())
+                os_version = f"{spec.get('distro_label', '?')}, v{spec.get('version', '?')}"
+            except Exception:
+                os_version = "?"
             if container_exists(name):
                 state = container_state(name)
                 if state == "RUNNING":
                     ip = get_ip(name) or ""
                     mem_text = format_mem_gb(get_container_memory_gb(name))
-                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]")
+                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]  [dim]({os_version})[/dim]")
                     lines.append(f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]")
                 else:
-                    lines.append(f"[yellow]●[/yellow] {name}  [dim](stopped)[/dim]")
+                    lines.append(f"[yellow]●[/yellow] {name}  [dim]({os_version}, stopped)[/dim]")
             else:
-                lines.append(f"[dim]○ {name}  (spec only)[/dim]")
+                lines.append(f"[dim]○ {name}  ({os_version}, spec only)[/dim]")
 
         lines.append("")
         lines.append("[bold]agents[/bold]")
