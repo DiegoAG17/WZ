@@ -48,13 +48,17 @@ from wz.provision import (
     SERVER_MEMORY_TIERS,
     container_exists,
     container_state,
+    create_snapshot,
+    delete_snapshot,
     extract_installer_password,
     get_bridge_network,
     get_ip,
     launch_shell_in_new_terminal,
+    list_snapshots,
     parse_custom_memory,
     provisioning_status,
     read_provision_log,
+    restore_snapshot,
     retry_provisioning,
     show_password_in_new_terminal,
     start_container,
@@ -351,6 +355,235 @@ class ConnectScreen(Screen):
             return
         name = event.option_id.removeprefix("shell-")
         start_shell(self, name)
+
+
+# ---------------------------------------------------------------------------
+# Snapshots -- real btrfs copy-on-write filesystem snapshots (confirmed
+# directly: creating one takes ~100ms and changes disk usage by nothing),
+# not full copies. Nothing here makes storage "incremental" -- that's just
+# what Incus snapshots already are on this host's btrfs storage pool.
+# ---------------------------------------------------------------------------
+
+
+class SnapshotsScreen(Screen):
+    """Top-level 'Snapshots' menu: pick any environment or agent that
+    actually has a container (spec-only entries have nothing to snapshot)."""
+
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #snapshot_targets {
+        height: 18;
+    }
+    #snapshot_targets > .option-list--option-highlighted {
+        background: $primary-darken-2;
+        color: $primary-lighten-3;
+    }
+    #snapshot_targets:focus > .option-list--option-highlighted {
+        background: $primary-darken-2;
+        color: $primary-lighten-3;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static("[bold]Snapshots[/bold] — pick an environment or agent")
+        yield OptionList(id="snapshot_targets")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+
+    def refresh_list(self) -> None:
+        opts = self.query_one("#snapshot_targets", OptionList)
+        opts.clear_options()
+        envs = [p.stem for p in list_existing_specs() if container_exists(p.stem)]
+        agents = [p.stem for p in list_existing_agent_specs() if container_exists(p.stem)]
+
+        if not envs and not agents:
+            opts.add_option(Option("(nothing yet — create an environment or agent first)", disabled=True))
+            return
+
+        chip = self.app.current_theme.primary
+        if envs:
+            opts.add_option(Option(f"[black on {chip}] ENVIRONMENTS [/black on {chip}]", disabled=True))
+            for name in envs:
+                state = container_state(name).lower()
+                opts.add_option(Option(f"{name}   [dim]({state})[/dim]", id=f"snapof-{name}"))
+        if agents:
+            opts.add_option(Option(f"[black on {chip}] AGENTS [/black on {chip}]", disabled=True))
+            for name in agents:
+                state = container_state(name).lower()
+                opts.add_option(Option(f"{name}   [dim]({state})[/dim]", id=f"snapof-{name}"))
+
+        for i in range(opts.option_count):
+            if not opts.get_option_at_index(i).disabled:
+                opts.highlighted = i
+                break
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id is None:
+            return
+        name = event.option_id.removeprefix("snapof-")
+        self.app.push_screen(SnapshotManageScreen(name), lambda _: self.refresh_list())
+
+
+class SnapshotActionScreen(ModalScreen[str | None]):
+    """Pick what to do with one existing snapshot: dismisses with 'restore',
+    'delete', or None (cancelled)."""
+
+    CSS = """
+    SnapshotActionScreen {
+        align: center middle;
+    }
+    #snap_action_box {
+        width: 56;
+        height: auto;
+        border: round $warning;
+        padding: 1 2;
+        background: $surface;
+    }
+    #snap_action_buttons {
+        height: auto;
+        align: right middle;
+        margin-top: 1;
+    }
+    """
+
+    def __init__(self, instance_name: str, snapshot_name: str) -> None:
+        super().__init__()
+        self.instance_name = instance_name
+        self.snapshot_name = snapshot_name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="snap_action_box"):
+            yield Static(f"[bold]{self.snapshot_name}[/bold] on '{self.instance_name}'")
+            with Horizontal(id="snap_action_buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Delete", id="delete", variant="error")
+                yield Button("Restore", id="restore", variant="success")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None if event.button.id == "cancel" else event.button.id)
+
+
+class SnapshotManageScreen(Screen):
+    """Create/restore/delete snapshots for one specific environment or agent."""
+
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #snap_list {
+        height: 14;
+    }
+    #snap_spinner {
+        height: 1;
+    }
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.instance_name = name
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(f"[bold]Snapshots: {self.instance_name}[/bold]")
+        yield Button("+ Create new snapshot", id="create_snap", variant="success")
+        yield OptionList(id="snap_list")
+        yield LoadingIndicator(id="snap_spinner")
+        yield Static(id="snap_status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#snap_spinner", LoadingIndicator).display = False
+        self.refresh_list()
+
+    def refresh_list(self) -> None:
+        opts = self.query_one("#snap_list", OptionList)
+        opts.clear_options()
+        snaps = list_snapshots(self.instance_name)
+        if not snaps:
+            opts.add_option(Option("(no snapshots yet)", disabled=True))
+            return
+        for s in snaps:
+            opts.add_option(Option(f"{s['name']}   [dim]{s['taken_at']}[/dim]", id=f"snap-{s['name']}"))
+        opts.highlighted = 0
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id != "create_snap":
+            return
+        snapshot_name = f"manual-{datetime.now():%Y%m%d-%H%M%S}"
+        status = self.query_one("#snap_status", Static)
+        spinner = self.query_one("#snap_spinner", LoadingIndicator)
+        create_btn = self.query_one("#create_snap", Button)
+
+        def apply_create(result) -> None:
+            ok, out = result
+            status.update(f"[green]Created '{snapshot_name}'.[/green]" if ok else f"[red]Failed:[/red] {out}")
+            if ok:
+                self.refresh_list()
+
+        run_in_background(
+            self, status, spinner, lambda: create_snapshot(self.instance_name, snapshot_name),
+            apply_create, "Creating snapshot...", disable=(create_btn,),
+        )
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id is None:
+            return
+        snapshot_name = event.option_id.removeprefix("snap-")
+
+        def handle_choice(action: str | None) -> None:
+            if action == "restore":
+                self._restore(snapshot_name)
+            elif action == "delete":
+                self._delete(snapshot_name)
+
+        self.app.push_screen(SnapshotActionScreen(self.instance_name, snapshot_name), handle_choice)
+
+    def _restore(self, snapshot_name: str) -> None:
+        def confirmed(yes: bool) -> None:
+            if not yes:
+                return
+            status = self.query_one("#snap_status", Static)
+            spinner = self.query_one("#snap_spinner", LoadingIndicator)
+
+            def apply_restore(result) -> None:
+                ok, out = result
+                status.update(f"[green]Restored to '{snapshot_name}'.[/green]" if ok else f"[red]Failed:[/red] {out}")
+
+            run_in_background(
+                self, status, spinner, lambda: restore_snapshot(self.instance_name, snapshot_name),
+                apply_restore, f"Restoring '{self.instance_name}' to '{snapshot_name}'...",
+            )
+
+        self.app.push_screen(
+            ConfirmScreen(
+                f"Restore '{self.instance_name}' to '{snapshot_name}'? "
+                f"This discards any changes made since then. If it's running, it'll restart to apply cleanly."
+            ),
+            confirmed,
+        )
+
+    def _delete(self, snapshot_name: str) -> None:
+        def confirmed(yes: bool) -> None:
+            if not yes:
+                return
+            status = self.query_one("#snap_status", Static)
+            spinner = self.query_one("#snap_spinner", LoadingIndicator)
+
+            def apply_delete(result) -> None:
+                ok, out = result
+                status.update(f"[green]Deleted '{snapshot_name}'.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                if ok:
+                    self.refresh_list()
+
+            run_in_background(
+                self, status, spinner, lambda: delete_snapshot(self.instance_name, snapshot_name),
+                apply_delete, f"Deleting '{snapshot_name}'...",
+            )
+
+        self.app.push_screen(ConfirmScreen(f"Delete snapshot '{snapshot_name}'? This cannot be undone."), confirmed)
 
 
 # ---------------------------------------------------------------------------

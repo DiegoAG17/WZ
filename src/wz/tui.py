@@ -28,6 +28,7 @@ from wz.screens import (
     CreateEnvironmentScreen,
     EnvironmentsScreen,
     HealthcheckScreen,
+    SnapshotsScreen,
     VersionsScreen,
 )
 
@@ -440,6 +441,8 @@ class DashboardScreen(Screen):
             self.app.push_screen(AddAgentScreen())
         elif action == "connect":
             self.app.push_screen(ConnectScreen())
+        elif action == "snapshots":
+            self.app.push_screen(SnapshotsScreen())
         elif action == "healthcheck":
             self.app.push_screen(HealthcheckScreen())
         elif action == "check_versions":
