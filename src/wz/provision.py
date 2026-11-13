@@ -75,7 +75,7 @@ bash builder.sh -i || { echo WZ_FAILED:build-installer; exit 1; }
 bash builder.sh -p || { echo WZ_FAILED:build-passwords-tool; exit 1; }
 
 echo "== running the all-in-one install (indexer + manager + dashboard) =="
-bash wazuh-install.sh -a -id || { echo WZ_FAILED:install; exit 1; }
+bash wazuh-install.sh -a -id__DEV_FLAG__ || { echo WZ_FAILED:install; exit 1; }
 __PASSWORD_BLOCK__
 echo WZ_DONE
 """
@@ -94,6 +94,13 @@ def _render_script(version: str, admin_password: str | None, pkg_family: str) ->
     script = script.replace("__DEPS_INSTALL__", DEPS_INSTALL_BY_FAMILY[pkg_family])
     script = script.replace("__REPO__", INSTALLER_REPO)
     script = script.replace("__TAG__", f"v{version}")
+    # Pre-release versions (e.g. 5.0.0-rc2) only exist on the installer's
+    # pre-release/staging bucket, never on the production one it defaults to
+    # — '-d' tells it to use that bucket instead. A stable version like
+    # 4.14.10 has no '-' suffix, so this leaves the default (production)
+    # bucket alone, which is where those packages actually live.
+    dev_flag = " -d" if "-" in version else ""
+    script = script.replace("__DEV_FLAG__", dev_flag)
     if admin_password:
         block = PASSWORD_BLOCK_TEMPLATE.replace("__ADMIN_PASSWORD__", shlex.quote(admin_password))
     else:
