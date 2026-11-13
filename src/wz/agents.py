@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import gzip
+import json
 import re
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -212,35 +214,72 @@ def fetch_registration_password(manager_name: str) -> str | None:
     return None
 
 
+def _deregister_agent_via_api(manager_name: str, agent_name: str) -> tuple[bool, str]:
+    """Wazuh 5.x path: no CLI tools exist there (5.x moved off /var/ossec to
+    /var/wazuh-manager and dropped agent_control/manage_agents entirely), so
+    agent removal goes through the manager's own REST API on 127.0.0.1:55000.
+    The API admin password is written by the installer to
+    /etc/wazuh-manager/export/credentials.env (WAZUH_MANAGER_API_PASSWORD,
+    user 'wazuh') -- same export-file pattern as the indexer admin password.
+    The API binds localhost only, so every call runs inside the manager
+    container via incus exec; the password never leaves it either (read into
+    a shell variable in the same exec, not through Python)."""
+    auth_prefix = (
+        'PASS=$(grep "^WAZUH_MANAGER_API_PASSWORD=" /etc/wazuh-manager/export/credentials.env | cut -d= -f2-) && '
+        'TOKEN=$(curl -sk -u "wazuh:$PASS" -X POST '
+        '"https://127.0.0.1:55000/security/user/authenticate?raw=true" --max-time 10) && '
+    )
+
+    quoted_name = urllib.parse.quote(agent_name)
+    rc, out = host_run([
+        "incus", "exec", manager_name, "--", "bash", "-c",
+        auth_prefix + 'curl -sk -H "Authorization: Bearer $TOKEN" '
+        f'"https://127.0.0.1:55000/agents?name={quoted_name}&select=id" --max-time 10',
+    ])
+    if rc != 0:
+        return False, f"couldn't query the manager's API for the agent id: {out}"
+    try:
+        items = json.loads(out)["data"]["affected_items"]
+    except (json.JSONDecodeError, KeyError) as e:
+        return False, f"unexpected API response looking up the agent: {e}: {out[:200]}"
+    if not items:
+        return True, "agent was never registered on the manager"
+    agent_id = items[0]["id"]
+
+    rc, out = host_run([
+        "incus", "exec", manager_name, "--", "bash", "-c",
+        auth_prefix + 'curl -sk -H "Authorization: Bearer $TOKEN" -X DELETE '
+        f'"https://127.0.0.1:55000/agents?agents_list={agent_id}&status=all&older_than=0s" --max-time 15',
+    ])
+    if rc != 0:
+        return False, f"the API delete call failed: {out}"
+    try:
+        deleted = json.loads(out)["data"]["affected_items"]
+    except (json.JSONDecodeError, KeyError) as e:
+        return False, f"unexpected API response deleting the agent: {e}: {out[:200]}"
+    if agent_id in deleted:
+        return True, f"removed agent id {agent_id} via the manager's REST API"
+    return False, f"the API accepted the request but didn't delete agent {agent_id}: {out[:200]}"
+
+
 def deregister_agent_from_manager(manager_name: str, agent_name: str) -> tuple[bool, str]:
     """Removes agent_name's registration from manager_name's own agent
-    database via 'manage_agents -r', so destroying/recreating an agent
-    doesn't leave a stale Active/Disconnected entry on the manager forever.
-    Wazuh never does this on its own -- it only notices an agent stopped
-    sending heartbeats, it doesn't forget the registration. No-op (returns
-    True) if the manager isn't running or the agent was never actually
-    registered there -- neither is a failure worth blocking destroy over.
+    database, so destroying/recreating an agent doesn't leave a stale
+    Active/Disconnected entry on the manager forever. Wazuh never does this
+    on its own -- it only notices an agent stopped sending heartbeats, it
+    doesn't forget the registration. No-op (returns True) if the manager
+    isn't running or the agent was never actually registered there --
+    neither is a failure worth blocking destroy over.
 
-    Wazuh 5.x manager containers don't have this at all -- confirmed
-    directly: 5.x moved off /var/ossec entirely (now /var/wazuh-manager) and
-    dropped the legacy agent_control/manage_agents CLI tools in favor of the
-    REST API (framework/wazuh/agent.py), which needs an authenticated HTTPS
-    call, not a CLI call -- not implemented here, since no 5.x agent can
-    currently even be created (fetch_available_agent_versions confirms no
-    5.x agent package is published yet). Returns a clear, explicit reason in
-    that case rather than silently doing nothing, so this doesn't quietly
-    stop working the moment that changes."""
+    4.x managers: 'manage_agents -r' (the legacy CLI). 5.x managers dropped
+    those tools entirely, so removal goes through the REST API instead --
+    see _deregister_agent_via_api."""
     if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
         return True, "manager not running — nothing to clean up there"
 
     rc, out = host_run(["incus", "exec", manager_name, "--", "test", "-x", "/var/ossec/bin/agent_control"])
     if rc != 0:
-        return False, (
-            f"'{manager_name}' has no /var/ossec/bin/agent_control (likely a Wazuh 5.x manager, which "
-            f"dropped the legacy CLI tools in favor of its REST API) -- deregistering agents there isn't "
-            f"implemented yet. The agent container was still destroyed; you may need to remove the stale "
-            f"entry from the dashboard manually."
-        )
+        return _deregister_agent_via_api(manager_name, agent_name)
 
     rc, out = host_run(["incus", "exec", manager_name, "--", "/var/ossec/bin/agent_control", "-l"])
     if rc != 0:
