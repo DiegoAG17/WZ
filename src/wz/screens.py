@@ -835,14 +835,63 @@ class CreateEnvironmentScreen(Screen):
 
 
 # ---------------------------------------------------------------------------
+# Environments / Agents top-level submenus -- each is one menu item that
+# expands into Create/Manage, instead of those being separate top-level
+# items. Deliberately tiny, near-identical screens rather than one
+# parameterized class: the two menus will likely diverge (e.g. Environments
+# may eventually get more entries like Snapshots or topology choices) and
+# forcing them through a shared abstraction now would just make that harder.
+# ---------------------------------------------------------------------------
+
+
+class EnvironmentsMenuScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static("[bold]Environments[/bold]")
+        yield OptionList("Create environment", "Manage environments", id="env_menu")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#env_menu", OptionList).highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_index == 0:
+            self.app.push_screen(CreateEnvironmentScreen())
+        else:
+            self.app.push_screen(EnvironmentsScreen(show_agents=False))
+
+
+class AgentsMenuScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static("[bold]Agents[/bold]")
+        yield OptionList("Add agent", "Manage agents", id="agents_menu")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#agents_menu", OptionList).highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_index == 0:
+            self.app.push_screen(AddAgentScreen())
+        else:
+            self.app.push_screen(EnvironmentsScreen(show_environments=False))
+
+
+# ---------------------------------------------------------------------------
 # Manage existing environments
 # ---------------------------------------------------------------------------
 
 
 class EnvironmentsScreen(Screen):
-    """Lists both environments and agents — one place to manage everything
-    that's actually a container, rather than splitting agent management into
-    a separate top-level menu item that doesn't exist."""
+    """Lists environments and/or agents -- which ones is controlled by
+    show_environments/show_agents, so the same screen backs 'Manage
+    environments' (agents hidden), 'Manage agents' (environments hidden),
+    and, if ever wanted, both at once (the default)."""
 
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
@@ -860,9 +909,20 @@ class EnvironmentsScreen(Screen):
     }
     """
 
+    def __init__(self, show_environments: bool = True, show_agents: bool = True) -> None:
+        super().__init__()
+        self.show_environments = show_environments
+        self.show_agents = show_agents
+
     def compose(self) -> ComposeResult:
+        if self.show_environments and self.show_agents:
+            title = "[bold]Environments & agents[/bold] — select one"
+        elif self.show_environments:
+            title = "[bold]Manage environments[/bold] — select one"
+        else:
+            title = "[bold]Manage agents[/bold] — select one"
         yield Header()
-        yield Static("[bold]Environments & agents[/bold] — select one")
+        yield Static(title)
         yield OptionList(id="env_list")
         yield Footer()
 
@@ -893,13 +953,13 @@ class EnvironmentsScreen(Screen):
     def refresh_list(self) -> None:
         opts = self.query_one("#env_list", OptionList)
         opts.clear_options()
-        env_specs = list_existing_specs()
-        agent_specs = list_existing_agent_specs()
+        env_specs = list_existing_specs() if self.show_environments else []
+        agent_specs = list_existing_agent_specs() if self.show_agents else []
         self._items: list[tuple[str, Path]] = [("env", p) for p in env_specs] + [
             ("agent", p) for p in agent_specs
         ]
         if not self._items:
-            opts.add_option(Option("(nothing yet — use Create environment or Add agents)", disabled=True))
+            opts.add_option(Option("(nothing yet)", disabled=True))
             return
 
         chip = self.app.current_theme.primary

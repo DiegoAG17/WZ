@@ -488,6 +488,21 @@ def provisioning_status(name: str) -> str:
     return "installing"
 
 
+def check_wazuh_services(name: str) -> dict[str, bool]:
+    """{'indexer': bool, 'manager': bool, 'dashboard': bool} -- whether each
+    service is actually active right now, not just whether the container
+    itself is running. 'systemctl is-active a b c' exits non-zero if ANY of
+    them aren't active, but still prints every service's own status on its
+    own line regardless -- so this reads the output, not the exit code."""
+    _, out = host_run([
+        "incus", "exec", name, "--", "systemctl", "is-active",
+        "wazuh-indexer", "wazuh-manager", "wazuh-dashboard",
+    ])
+    lines_out = out.strip().splitlines()
+    keys = ["indexer", "manager", "dashboard"]
+    return {k: (lines_out[i].strip() == "active" if i < len(lines_out) else False) for i, k in enumerate(keys)}
+
+
 def tail_provision_log(name: str, lines: int = 20) -> str:
     rc, out = host_run(["incus", "exec", name, "--", "tail", "-n", str(lines), "/root/provision.log"])
     return out if rc == 0 else "(log not available yet)"

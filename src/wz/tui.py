@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import yaml
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -16,26 +16,26 @@ from wz.agents import list_existing_agent_specs
 from wz.environments import list_existing_specs
 from wz.provision import (
     check_container_connectivity,
+    check_wazuh_services,
     container_exists,
     container_state,
     get_container_memory_gb,
     get_ip,
+    list_snapshots,
     provisioning_status,
 )
 from wz.screens import (
-    AddAgentScreen,
+    AgentsMenuScreen,
     ConnectScreen,
-    CreateEnvironmentScreen,
-    EnvironmentsScreen,
+    EnvironmentsMenuScreen,
     HealthcheckScreen,
     SnapshotsScreen,
     VersionsScreen,
 )
 
 MENU_ITEMS = [
-    ("Create environment", "create"),
-    ("Manage existing environments", "manage"),
-    ("Add agents", "agents"),
+    ("Environments", "environments"),
+    ("Agents", "agents"),
     ("Connect (shell / ssh)", "connect"),
     ("Snapshots", "snapshots"),
     ("Check for new Wazuh versions", "check_versions"),
@@ -184,6 +184,23 @@ def format_mem_gb(mem: float | None) -> str:
     return f"{mem:.1f} GB"
 
 
+def format_relative_time(iso_str: str) -> str:
+    """'2026-11-13T15:16:15Z' -> '5m ago'. Falls back to the raw string if it
+    doesn't parse, rather than hiding a real value behind an exception."""
+    try:
+        taken = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        seconds = (datetime.now(timezone.utc) - taken).total_seconds()
+    except (ValueError, TypeError):
+        return iso_str
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h ago"
+    return f"{int(seconds // 86400)}d ago"
+
+
 def render_bar(fraction: float, width: int = 18) -> str:
     """A btop-style threshold-colored gauge: green/yellow/red by severity."""
     fraction = max(0.0, min(1.0, fraction))
@@ -248,8 +265,23 @@ class ResourcePanel(Vertical):
         self.query_one("#ram_spark", Sparkline).data = list(self._ram_history)
 
 
+def _read_agent_targets() -> tuple[list, list[str]]:
+    """Returns (agent_specs, targets) -- shared by EnvironmentsPanel (for
+    per-environment agent counts) and AgentsPanel (for each agent's own
+    target display), so the spec files only get read once per refresh."""
+    agent_specs = list_existing_agent_specs()
+    targets = []
+    for p in agent_specs:
+        try:
+            targets.append(yaml.safe_load(p.read_text()).get("environment", "?"))
+        except Exception:
+            targets.append("?")
+    return agent_specs, targets
+
+
 class EnvironmentsPanel(Static):
-    """Environments + agents status — the other btop-style corner panel."""
+    """Environments only -- agents have their own AgentsPanel now, so this
+    stays focused on one concept per panel instead of mixing both."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -261,6 +293,7 @@ class EnvironmentsPanel(Static):
 
     def refresh_envs(self) -> None:
         specs = list_existing_specs()
+        _, agent_targets = _read_agent_targets()
         lines = []
 
         total_kb, _ = read_meminfo()
@@ -292,24 +325,43 @@ class EnvironmentsPanel(Static):
                     note = f"  [dim]({status_word})[/dim]" if status_word != "running" else ""
                     ip = get_ip(name) or ""
                     mem_text = format_mem_gb(get_container_memory_gb(name))
-                    lines.append(f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]({os_version})[/dim]")
+                    agent_count = agent_targets.count(name)
+                    snap_count = len(list_snapshots(name))
+                    extras = []
+                    if agent_count:
+                        extras.append(f"{agent_count} agent{'s' if agent_count != 1 else ''}")
+                    if snap_count:
+                        extras.append(f"{snap_count} snapshot{'s' if snap_count != 1 else ''}")
+                    extra_text = f"  [dim]· {', '.join(extras)}[/dim]" if extras else ""
+                    lines.append(f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]({os_version})[/dim]{extra_text}")
                     lines.append(f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]")
                 else:
                     lines.append(f"[red]●[/red] {name}  [dim]({os_version}, stopped)[/dim]")
             else:
                 lines.append(f"[dim]○ {name}  ({os_version}, spec only)[/dim]")
+        self.update("\n".join(lines))
 
-        lines.append("")
-        lines.append("[bold]agents[/bold]")
-        agent_specs = list_existing_agent_specs()
+
+class AgentsPanel(Static):
+    """Agents only -- split out of the old combined EnvironmentsPanel so
+    environments and agents each get their own clearly-labeled space,
+    matching the same split now used in the main menu."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.border_title = "agents"
+
+    def on_mount(self) -> None:
+        self.set_interval(3.0, self.refresh_agents)
+        self.refresh_agents()
+
+    def refresh_agents(self) -> None:
+        agent_specs, agent_targets = _read_agent_targets()
+        lines = []
         if not agent_specs:
             lines.append("[dim](none yet)[/dim]")
-        for path in agent_specs:
+        for path, target in zip(agent_specs, agent_targets):
             name = path.stem
-            try:
-                target = yaml.safe_load(path.read_text()).get("environment", "?")
-            except Exception:
-                target = "?"
             if container_exists(name):
                 state = container_state(name)
                 if state == "RUNNING":
@@ -321,6 +373,38 @@ class EnvironmentsPanel(Static):
                     lines.append(f"[red]●[/red] {name}  [dim](stopped, → {target})[/dim]")
             else:
                 lines.append(f"[dim]○ {name}  (spec only, → {target})[/dim]")
+        self.update("\n".join(lines))
+
+
+class SnapshotsSummaryPanel(Static):
+    """Snapshot counts + most recent age per environment -- this had zero
+    visibility on the dashboard before, only reachable by opening the
+    Snapshots screen for one environment at a time. Polls slower than the
+    other panels (snapshots don't change by themselves) and only looks at
+    environments, since that's where the real multi-GB Wazuh state lives."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.border_title = "snapshots"
+
+    def on_mount(self) -> None:
+        self.set_interval(10.0, self.refresh_snapshots)
+        self.refresh_snapshots()
+
+    def refresh_snapshots(self) -> None:
+        containers = [p.stem for p in list_existing_specs() if container_exists(p.stem)]
+        if not containers:
+            self.update("[dim](no environments yet)[/dim]")
+            return
+        lines = []
+        for name in containers:
+            snaps = list_snapshots(name)
+            if snaps:
+                latest = format_relative_time(snaps[0]["taken_at"])
+                count = len(snaps)
+                lines.append(f"[bold]{name}[/bold]  {count} snapshot{'s' if count != 1 else ''}  [dim](latest: {latest})[/dim]")
+            else:
+                lines.append(f"[dim]{name}  no snapshots[/dim]")
         self.update("\n".join(lines))
 
 
@@ -345,6 +429,43 @@ class ActivityFeed(RichLog):
         self._shown = len(log)
 
 
+class ServicesPanel(Static):
+    """Per-environment Wazuh service health -- indexer/manager/dashboard,
+    not just whether the container itself is running. This is real,
+    non-obvious information: a container can be fully 'RUNNING' while one
+    of its three Wazuh services is actually down inside it (confirmed
+    directly earlier this session, e.g. the dashboard-before-manager boot
+    race), and that was previously only visible by drilling into a specific
+    environment's detail screen -- this surfaces it at a glance instead."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.border_title = "services"
+
+    def on_mount(self) -> None:
+        self.set_interval(5.0, self.refresh_services)
+        self.refresh_services()
+
+    def refresh_services(self) -> None:
+        specs = list_existing_specs()
+        running = [p.stem for p in specs if container_exists(p.stem) and container_state(p.stem) == "RUNNING"]
+        if not running:
+            self.update("[dim](no environments running)[/dim]")
+            return
+
+        def dot(ok: bool) -> str:
+            return "[#00ff41]●[/#00ff41]" if ok else "[red]●[/red]"
+
+        lines = []
+        for name in running:
+            health = check_wazuh_services(name)
+            lines.append(
+                f"[bold]{name}[/bold]   indexer {dot(health['indexer'])}   "
+                f"manager {dot(health['manager'])}   dashboard {dot(health['dashboard'])}"
+            )
+        self.update("\n".join(lines))
+
+
 class DashboardScreen(Screen):
     """The home screen. Its BINDINGS (number-key shortcuts) are naturally
     scoped to when this screen is actually active — unlike putting them on
@@ -352,26 +473,39 @@ class DashboardScreen(Screen):
     screen is open or while typing into an Input field."""
 
     CSS = """
-    DashboardScreen {
-        align: left top;
+    #main_row {
+        height: 1fr;
     }
-    #top_row {
-        height: auto;
-    }
-    #left {
+    #col_left {
         width: 1fr;
         min-width: 28;
-        height: auto;
+        height: 100%;
+    }
+    #col_center {
+        width: 2fr;
+        min-width: 30;
+        height: 100%;
+    }
+    #col_right {
+        width: 1fr;
+        min-width: 28;
+        height: 100%;
+    }
+    #left {
+        height: 1fr;
         border: round $primary;
         padding: 1;
     }
     #left Static, #left Sparkline {
         margin-top: 1;
     }
+    #activity {
+        height: 1fr;
+        border: round $primary;
+        padding: 0 1;
+    }
     #center {
-        width: 2fr;
-        min-width: 30;
-        height: auto;
+        height: 1fr;
         border: round $primary;
         padding: 1;
     }
@@ -385,17 +519,25 @@ class DashboardScreen(Screen):
     #menu {
         height: auto;
     }
+    #services {
+        height: 1fr;
+        border: round $primary;
+        padding: 0 1;
+    }
     #right {
-        width: 1fr;
-        min-width: 28;
-        height: auto;
+        height: 1fr;
         border: round $primary;
         padding: 1;
     }
-    #activity {
-        height: 10;
+    #agents_panel {
+        height: 1fr;
         border: round $primary;
-        padding: 0 1;
+        padding: 1;
+    }
+    #snapshots_panel {
+        height: 1fr;
+        border: round $primary;
+        padding: 1;
     }
     """
 
@@ -405,13 +547,19 @@ class DashboardScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True, icon="")
-        with Horizontal(id="top_row"):
-            yield ResourcePanel(id="left")
-            with Vertical(id="center"):
-                yield Static(rendered_logo(self.app.current_theme.primary), id="logo")
-                yield OptionList(*(label for label, _ in MENU_ITEMS), id="menu")
-            yield EnvironmentsPanel(id="right")
-        yield ActivityFeed(id="activity")
+        with Horizontal(id="main_row"):
+            with Vertical(id="col_left"):
+                yield ResourcePanel(id="left")
+                yield ActivityFeed(id="activity")
+            with Vertical(id="col_center"):
+                with Vertical(id="center"):
+                    yield Static(rendered_logo(self.app.current_theme.primary), id="logo")
+                    yield OptionList(*(label for label, _ in MENU_ITEMS), id="menu")
+                yield ServicesPanel(id="services")
+            with Vertical(id="col_right"):
+                yield EnvironmentsPanel(id="right")
+                yield AgentsPanel(id="agents_panel")
+                yield SnapshotsSummaryPanel(id="snapshots_panel")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -433,12 +581,10 @@ class DashboardScreen(Screen):
         if action == "quit":
             self.app.exit()
             return
-        elif action == "create":
-            self.app.push_screen(CreateEnvironmentScreen())
-        elif action == "manage":
-            self.app.push_screen(EnvironmentsScreen())
+        elif action == "environments":
+            self.app.push_screen(EnvironmentsMenuScreen())
         elif action == "agents":
-            self.app.push_screen(AddAgentScreen())
+            self.app.push_screen(AgentsMenuScreen())
         elif action == "connect":
             self.app.push_screen(ConnectScreen())
         elif action == "snapshots":
