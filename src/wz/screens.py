@@ -302,11 +302,11 @@ class ConnectScreen(Screen):
         height: 18;
     }
     #connect_list > .option-list--option-highlighted {
-        background: $primary-darken-2;
+        background: $primary-background-darken-1;
         color: $primary-lighten-3;
     }
     #connect_list:focus > .option-list--option-highlighted {
-        background: $primary-darken-2;
+        background: $primary-background-darken-1;
         color: $primary-lighten-3;
     }
     """
@@ -376,11 +376,11 @@ class SnapshotsScreen(Screen):
         height: 18;
     }
     #snapshot_targets > .option-list--option-highlighted {
-        background: $primary-darken-2;
+        background: $primary-background-darken-1;
         color: $primary-lighten-3;
     }
     #snapshot_targets:focus > .option-list--option-highlighted {
-        background: $primary-darken-2;
+        background: $primary-background-darken-1;
         color: $primary-lighten-3;
     }
     """
@@ -900,11 +900,11 @@ class EnvironmentsScreen(Screen):
         height: 18;
     }
     #env_list > .option-list--option-highlighted {
-        background: $primary-darken-2;
+        background: $primary-background-darken-1;
         color: $primary-lighten-3;
     }
     #env_list:focus > .option-list--option-highlighted {
-        background: $primary-darken-2;
+        background: $primary-background-darken-1;
         color: $primary-lighten-3;
     }
     """
