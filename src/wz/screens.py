@@ -57,6 +57,7 @@ from wz.provision import (
     start_container,
     start_provisioning,
     stop_container,
+    supported_env_distros,
 )
 from wz.versions import OTHER_VERSION_LABEL, fetch_latest_versions, load_versions, save_versions
 
@@ -269,21 +270,23 @@ class CreateEnvironmentScreen(Screen):
             yield Static("[bold]Environment name[/bold]")
             yield Input(placeholder="e.g. ticket-1234", id="name_input")
 
+            versions = load_versions()
             yield Static("[bold]Wazuh version[/bold]", id="version_label")
             with RadioSet(id="version_choice"):
-                for ver, note in load_versions():
+                for ver, note in versions:
                     yield RadioButton(f"{ver}" + (f"  ({note})" if note else ""), value=True)
                 yield RadioButton(OTHER_VERSION_LABEL)
             yield Input(placeholder="custom version string", id="version_custom", classes="hidden")
 
             yield Static(
-                "[bold]Operating system[/bold]  [dim](the installer may warn about "
-                "unsupported OS/version combos — it still proceeds)[/dim]",
+                "[bold]Operating system[/bold]  [dim](filtered to what's supported for the "
+                "selected Wazuh version)[/dim]",
                 id="os_label",
             )
+            self._env_distros = supported_env_distros(versions[0][0] if versions else "4.0.0")
             with RadioSet(id="os_choice"):
-                for label, _image, _family in AGENT_DISTROS:
-                    yield RadioButton(label, value=True)
+                for i, (label, _image, _family) in enumerate(self._env_distros):
+                    yield RadioButton(label, value=(i == 0))
 
             yield Static("[bold]Admin credentials[/bold]", id="creds_label")
             with RadioSet(id="creds_choice"):
@@ -320,18 +323,36 @@ class CreateEnvironmentScreen(Screen):
         if not list_existing_specs():
             self._set_template_mode(False)
 
-    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+    async def _refresh_os_choices(self, version: str) -> None:
+        """Re-populates #os_choice to whatever's actually supported for this
+        Wazuh version -- RadioSet has no clear_options()-style API like
+        OptionList, so this removes and remounts its RadioButton children."""
+        self._env_distros = supported_env_distros(version)
+        os_set = self.query_one("#os_choice", RadioSet)
+        for child in list(os_set.children):
+            await child.remove()
+        for i, (label, _image, _family) in enumerate(self._env_distros):
+            await os_set.mount(RadioButton(label, value=(i == 0)))
+
+    async def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         if event.radio_set.id == "template_choice":
             self._set_template_mode(event.index != 0)
         elif event.radio_set.id == "version_choice":
             versions = load_versions()
-            self.query_one("#version_custom", Input).display = event.index == len(versions)
+            is_custom = event.index == len(versions)
+            self.query_one("#version_custom", Input).display = is_custom
+            if not is_custom:
+                await self._refresh_os_choices(versions[event.index][0])
         elif event.radio_set.id == "creds_choice":
             self.query_one("#creds_custom", Input).display = event.index == 2
         elif event.radio_set.id == "network_choice":
             self.query_one("#network_custom", Input).display = event.index == 1
         elif event.radio_set.id == "memory_choice":
             self.query_one("#memory_custom", Input).display = event.index == len(SERVER_MEMORY_TIERS)
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "version_custom":
+            await self._refresh_os_choices(event.value.strip() or "4.0.0")
 
     def _set_template_mode(self, using_template: bool) -> None:
         for widget_id in ("version_label", "version_choice", "os_label", "os_choice", "creds_label", "creds_choice"):
@@ -360,9 +381,10 @@ class CreateEnvironmentScreen(Screen):
             version = template["version"]
             admin_username = template["credentials"]["admin_username"]
             admin_password = template["credentials"]["admin_password"]
-            distro_label = template.get("distro_label", AGENT_DISTROS[0][0])
-            image = template.get("image", AGENT_DISTROS[0][1])
-            pkg_family = template.get("pkg_family", AGENT_DISTROS[0][2])
+            default_distro = supported_env_distros(version)[0]
+            distro_label = template.get("distro_label", default_distro[0])
+            image = template.get("image", default_distro[1])
+            pkg_family = template.get("pkg_family", default_distro[2])
         else:
             version_set = self.query_one("#version_choice", RadioSet)
             versions = load_versions()
@@ -381,7 +403,7 @@ class CreateEnvironmentScreen(Screen):
             if os_set.pressed_index is None:
                 status.update("[red]Pick an operating system.[/red]")
                 return
-            distro_label, image, pkg_family = AGENT_DISTROS[os_set.pressed_index]
+            distro_label, image, pkg_family = self._env_distros[os_set.pressed_index]
 
             creds_set = self.query_one("#creds_choice", RadioSet)
             admin_username = "admin"

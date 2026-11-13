@@ -13,10 +13,10 @@ from rich.console import Console
 from rich.prompt import IntPrompt, Prompt
 
 from wz.provision import (
-    OS_DISTROS,
     SERVER_MEMORY_TIERS,
     get_bridge_network,
     parse_custom_memory,
+    supported_env_distros,
 )
 from wz.versions import OTHER_VERSION_LABEL, load_versions, update_versions
 
@@ -144,17 +144,15 @@ def _pick_credentials(console: Console) -> Credentials:
     return Credentials(admin_username="admin", admin_password=password, mode="custom")
 
 
-def _pick_os(console: Console) -> tuple[str, str, str]:
-    """Returns (distro_label, image, pkg_family)."""
-    console.print("\n[bold]Operating system for this environment?[/bold]")
-    for i, (label, _image, _family) in enumerate(OS_DISTROS, start=1):
+def _pick_os(console: Console, version: str) -> tuple[str, str, str]:
+    """Returns (distro_label, image, pkg_family). Only offers OSes actually
+    listed as supported for the indexer at this Wazuh version."""
+    choices = supported_env_distros(version)
+    console.print(f"\n[bold]Operating system for this environment?[/bold] [dim](supported for Wazuh {version})[/dim]")
+    for i, (label, _image, _family) in enumerate(choices, start=1):
         console.print(f"  [bold cyan]{i}[/bold cyan]) {label}")
-    console.print(
-        "     [dim]The Wazuh installer may warn about unsupported OS/version combos on some "
-        "distros — it still proceeds, auto-installing whatever extra packages it needs.[/dim]"
-    )
-    choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, len(OS_DISTROS) + 1)], show_choices=False)
-    return OS_DISTROS[choice - 1]
+    choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, len(choices) + 1)], show_choices=False)
+    return choices[choice - 1]
 
 
 def _pick_memory(console: Console) -> str:
@@ -235,10 +233,11 @@ def create_environment_wizard(console: Console) -> Path:
             admin_password=template["credentials"]["admin_password"],
             mode="reused",
         )
+        default_distro = supported_env_distros(version)[0]
         distro_label, image, pkg_family = (
-            template.get("distro_label", OS_DISTROS[0][0]),
-            template.get("image", OS_DISTROS[0][1]),
-            template.get("pkg_family", OS_DISTROS[0][2]),
+            template.get("distro_label", default_distro[0]),
+            template.get("image", default_distro[1]),
+            template.get("pkg_family", default_distro[2]),
         )
         console.print(
             f"[dim]Reusing version {version}, OS ({distro_label}), and credentials from "
@@ -246,7 +245,7 @@ def create_environment_wizard(console: Console) -> Path:
         )
     else:
         version = _pick_version(console)
-        distro_label, image, pkg_family = _pick_os(console)
+        distro_label, image, pkg_family = _pick_os(console, version)
         creds = _pick_credentials(console)
 
     # Always asked fresh, even when reusing a template's version/credentials —

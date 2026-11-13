@@ -23,15 +23,27 @@ BRIDGE_NAME = "incusbr0"
 # alone. Capping the container's own visible RAM makes that same formula
 # produce a sane lab-sized heap instead.
 #
-# (label, incus memory limit). "Minimum" trades indexer stability for
-# footprint -- fine for a quick smoke test, not for anything you'd lean on.
-# "Recommended" (1GiB heap) is the tier verified end-to-end as actually
-# reliable. Custom is handled separately by each picker (free-text GiB).
+# (label, incus memory limit). Wazuh's own docs say an AIO host needs "at
+# least 8 GB of RAM" (5.0 install guide) -- but these environments are
+# disposable test labs, not production, so these tiers are picked from
+# actually testing fresh end-to-end installs at each size (5.0.0-rc2 AIO),
+# not from the production-oriented doc minimum:
+#   4GiB -> real cgroup OOM-kill on the indexer's java process (confirmed
+#           via dmesg) during the concurrent indexer+manager+dashboard
+#           startup peak -- steady-state RSS looked fine, peak wasn't.
+#   5GiB -> WZ_DONE, no OOM, real login verified -- but only ~330MB of
+#           headroom over the cap, thin for anything beyond a quick test.
+#   6GiB -> WZ_DONE, no OOM, real login verified, ~700MB headroom -- the
+#           lightest size with a comfortable margin, not just a bare pass.
+# "Minimum" is the lightest value that actually completed a real install
+# (5GiB) -- it works, but don't expect it to hold up under real agent
+# traffic. "Recommended" (6GiB) is the lightest one with real margin.
+# Custom is handled separately (free-text GiB) for anyone who wants more.
 SERVER_MEMORY_TIERS: list[tuple[str, str]] = [
-    ("Minimum", "2GiB"),
-    ("Recommended", "4GiB"),
+    ("Minimum", "5GiB"),
+    ("Recommended", "6GiB"),
 ]
-SERVER_MEMORY_DEFAULT = "4GiB"
+SERVER_MEMORY_DEFAULT = "6GiB"
 
 # Agents don't run anything memory-hungry (no JVM/indexer) -- these tiers are
 # mostly about letting Diego bound a lab agent's footprint on request, not
@@ -41,6 +53,29 @@ AGENT_MEMORY_TIERS: list[tuple[str, str]] = [
     ("Recommended", "512MiB"),
 ]
 AGENT_MEMORY_DEFAULT = "512MiB"
+
+# The Wazuh *indexer's* officially-supported OS list is narrower than, and
+# changes between, major versions -- checked directly against the docs
+# (installation-guide/wazuh-indexer) rather than assumed:
+#   4.x (current):  Amazon Linux 2/2023, CentOS Stream 10, RHEL 7/8/9/10,
+#                   Ubuntu 16.04/18.04/20.04/22.04/24.04
+#   5.x (5.0-rc):   Amazon Linux 2023, RHEL 9/10, Ubuntu 24.04/26.04
+# Of what OS_DISTROS actually offers images for, that narrows to the sets
+# below. This only applies to ENVIRONMENTS (the indexer-bearing AIO
+# server) -- agents keep the full OS_DISTROS list unfiltered, since the
+# much lighter wazuh-agent package has its own, broader OS support that
+# doesn't depend on the indexer's requirements.
+_ENV_OS_ALLOWED_V4 = {"Ubuntu 22.04", "Ubuntu 24.04", "Amazon Linux 2023"}
+_ENV_OS_ALLOWED_V5 = {"Ubuntu 24.04", "Amazon Linux 2023"}
+
+
+def supported_env_distros(version: str) -> list[tuple[str, str, str]]:
+    """OS_DISTROS filtered to what's actually listed as supported for the
+    indexer at this Wazuh version. Unknown/future majors fall back to the
+    narrower 5.x-style set rather than assuming broad compatibility."""
+    major = version.split(".")[0]
+    allowed = _ENV_OS_ALLOWED_V4 if major == "4" else _ENV_OS_ALLOWED_V5
+    return [d for d in OS_DISTROS if d[0] in allowed]
 
 
 def parse_custom_memory(raw: str, unit: str) -> str | None:
@@ -120,7 +155,7 @@ echo "== running the all-in-one install (indexer + manager + dashboard) =="
 # -id/--install-dependencies doesn't exist on older installer tags (confirmed:
 # 4.14.10 prints 'Unknow option: -id' and bails) -- only pass it when this
 # tag's own --help actually lists it, instead of assuming every version has it.
-if bash wazuh-install.sh --help 2>&1 | grep -qE -- '-id\b'; then
+if bash wazuh-install.sh --help 2>&1 | grep -qE -- '-id,'; then
     id_flag="-id"
 else
     id_flag=""
