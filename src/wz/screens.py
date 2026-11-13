@@ -29,6 +29,7 @@ from textual.widgets.option_list import Option
 from wz.agents import (
     AGENT_DISTROS,
     agent_version_allowed,
+    agent_version_unavailable_message,
     agent_provisioning_status,
     deregister_agent_from_manager,
     fetch_available_agent_versions,
@@ -1210,23 +1211,6 @@ def _running_environments() -> list[dict]:
     return result
 
 
-def _agent_version_unavailable_message(pkg_family: str, version: str, available: set[str]) -> str:
-    """Shared with AddAgentScreen and AgentDetailScreen's retry -- a version
-    missing from the package repo isn't something retrying can ever fix, so
-    both places need to say so the same way and point at what IS installable."""
-    newest = (
-        max(available, key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()))
-        if available else None
-    )
-    hint = f" The newest published {pkg_family} agent version is {newest}." if newest else ""
-    return (
-        f"[red]wazuh-agent {version} isn't published in the {pkg_family} repo "
-        f"(common right after a new/pre-release Wazuh version -- the server builds from source "
-        f"so it isn't limited this way, but agents install from pre-built packages). Retrying "
-        f"won't help until it's actually published.{hint}[/red]"
-    )
-
-
 class AddAgentScreen(Screen):
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
@@ -1391,7 +1375,7 @@ class AddAgentScreen(Screen):
                     f"check your connection and try again.[/red]"
                 )
             elif kind == "not_available":
-                status.update(_agent_version_unavailable_message(pkg_family, version, payload))
+                status.update(agent_version_unavailable_message(pkg_family, version, payload))
             else:
                 spec_path, ok = payload
                 self.app.log_activity(f"Created agent '{name}' ({distro_label}) for '{environment_name}'")
@@ -1523,7 +1507,7 @@ class AgentDetailScreen(Screen):
                     )
                 elif kind == "not_available":
                     status.update(
-                        _agent_version_unavailable_message(self.spec["pkg_family"], self.spec["version"], payload)
+                        agent_version_unavailable_message(self.spec["pkg_family"], self.spec["version"], payload)
                     )
                 else:
                     self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")

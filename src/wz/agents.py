@@ -11,15 +11,18 @@ from pathlib import Path
 
 import yaml
 from rich.console import Console
+from rich.prompt import IntPrompt, Prompt
 
 from wz.provision import (
     AGENT_MEMORY_DEFAULT,
+    AGENT_MEMORY_TIERS,
     OS_DISTROS,
     container_exists,
     container_state,
     get_ip,
     host_run,
     launch_container,
+    parse_custom_memory,
     push_and_run_script,
 )
 
@@ -189,6 +192,24 @@ def fetch_available_agent_versions(pkg_family: str) -> set[str]:
             if v is not None and v.attrib.get("ver"):
                 versions.add(v.attrib["ver"])
     return versions
+
+
+def agent_version_unavailable_message(pkg_family: str, version: str, available: set[str]) -> str:
+    """Shared across the TUI's AddAgentScreen/AgentDetailScreen retry and the
+    plain-CLI wizard -- a version missing from the package repo isn't
+    something retrying can ever fix, so every caller needs to say so the
+    same way and point at what IS installable."""
+    newest = (
+        max(available, key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()))
+        if available else None
+    )
+    hint = f" The newest published {pkg_family} agent version is {newest}." if newest else ""
+    return (
+        f"[red]wazuh-agent {version} isn't published in the {pkg_family} repo "
+        f"(common right after a new/pre-release Wazuh version -- the server builds from source "
+        f"so it isn't limited this way, but agents install from pre-built packages). Retrying "
+        f"won't help until it's actually published.{hint}[/red]"
+    )
 
 
 # Wazuh 5.x's wazuh-authd requires a registration password by default
@@ -382,6 +403,111 @@ def agent_provisioning_status(name: str) -> str:
     if m:
         return f"failed:{m.group(1)}"
     return "installing"
+
+
+def _running_environments_cli() -> list[dict]:
+    """Environments that are actually up -- agents need a live manager to
+    enroll against. Local import of environments.list_existing_specs avoids
+    a module-level import cycle (environments.py's own wizard does a local
+    import of list_existing_agent_specs from here for the same reason)."""
+    from wz.environments import list_existing_specs
+
+    result = []
+    for path in list_existing_specs():
+        if container_exists(path.stem) and container_state(path.stem) == "RUNNING":
+            result.append(yaml.safe_load(path.read_text()))
+    return result
+
+
+def create_agent_wizard(console: Console) -> Path | None:
+    """Plain-terminal equivalent of the TUI's 'Add agent' screen -- same
+    validation chain (duplicate name, version availability, version vs
+    manager compatibility), just driven by Rich prompts instead of widgets."""
+    from wz.environments import list_existing_specs
+
+    environments = _running_environments_cli()
+    if not environments:
+        console.print("[yellow]No running environments to enroll against — start one first.[/yellow]")
+        return None
+
+    while True:
+        name = Prompt.ask("\n[bold]Agent name[/bold]")
+        taken = {p.stem for p in list_existing_agent_specs()} | {p.stem for p in list_existing_specs()}
+        if name in taken or container_exists(name):
+            console.print(
+                f"[red]'{name}' is already in use by an existing agent or environment — "
+                f"pick a different name.[/red]"
+            )
+            continue
+        break
+
+    console.print("\n[bold]Operating system?[/bold]")
+    for i, (label, _image, _family) in enumerate(AGENT_DISTROS, start=1):
+        console.print(f"  [bold cyan]{i}[/bold cyan]) {label}")
+    distro_choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, len(AGENT_DISTROS) + 1)], show_choices=False)
+    distro_label, image, pkg_family = AGENT_DISTROS[distro_choice - 1]
+
+    console.print("\n[bold]Connect to which environment?[/bold]")
+    for i, spec in enumerate(environments, start=1):
+        console.print(f"  [bold cyan]{i}[/bold cyan]) {spec['name']}  (Wazuh {spec['version']})")
+    env_choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, len(environments) + 1)], show_choices=False)
+    environment_spec = environments[env_choice - 1]
+    environment_name = environment_spec["name"]
+    manager_version = environment_spec["version"]
+
+    console.print("\n[bold]Agent version?[/bold]")
+    console.print(f"  [bold cyan]1[/bold cyan]) Match the environment's version ({manager_version})")
+    console.print("  [bold cyan]2[/bold cyan]) Choose a different version")
+    version_choice = IntPrompt.ask("Select", choices=["1", "2"], show_choices=False)
+    if version_choice == 2:
+        from wz.versions import load_versions
+
+        versions = load_versions()
+        for i, (ver, note) in enumerate(versions, start=1):
+            suffix = f"  [dim]({note})[/dim]" if note else ""
+            console.print(f"  [bold cyan]{i}[/bold cyan]) {ver}{suffix}")
+        v_choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, len(versions) + 1)], show_choices=False)
+        version = versions[v_choice - 1][0]
+        if not agent_version_allowed(version, manager_version):
+            console.print(
+                f"[red]Agent version {version} is newer than the manager's {manager_version} — "
+                f"Wazuh doesn't support that.[/red]"
+            )
+            return None
+    else:
+        version = manager_version
+
+    console.print("\n[bold]RAM for this agent?[/bold]")
+    for i, (label, limit) in enumerate(AGENT_MEMORY_TIERS, start=1):
+        console.print(f"  [bold cyan]{i}[/bold cyan]) {label} ({limit})")
+    custom_idx = len(AGENT_MEMORY_TIERS) + 1
+    console.print(f"  [bold cyan]{custom_idx}[/bold cyan]) Custom")
+    mem_choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, custom_idx + 1)], show_choices=False)
+    if mem_choice == custom_idx:
+        while True:
+            raw = Prompt.ask("How many MiB of RAM")
+            memory_limit = parse_custom_memory(raw, "MiB")
+            if memory_limit:
+                break
+            console.print(f"[red]'{raw}' isn't a positive number.[/red]")
+    else:
+        memory_limit = AGENT_MEMORY_TIERS[mem_choice - 1][1]
+
+    console.print("\n[dim]Checking available agent package versions...[/dim]")
+    try:
+        available = fetch_available_agent_versions(pkg_family)
+    except Exception as e:
+        console.print(f"[red]Couldn't check available agent package versions ({e}) — try again.[/red]")
+        return None
+    if version not in available:
+        console.print(agent_version_unavailable_message(pkg_family, version, available))
+        return None
+
+    spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version, memory_limit)
+    console.print(f"\n[green]Spec saved:[/green] {spec_path}")
+    spec = yaml.safe_load(spec_path.read_text())
+    start_agent_provisioning(console, spec)
+    return spec_path
 
 
 def write_agent_spec(

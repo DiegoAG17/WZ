@@ -14,6 +14,7 @@ from rich.prompt import IntPrompt, Prompt
 
 from wz.provision import (
     SERVER_MEMORY_TIERS,
+    container_exists,
     get_bridge_network,
     parse_custom_memory,
     supported_env_distros,
@@ -223,8 +224,19 @@ def _pick_network(console: Console) -> dict:
 
 
 def create_environment_wizard(console: Console) -> Path:
+    from wz.agents import list_existing_agent_specs  # local import avoids a module cycle
+
     template = _pick_template(console)
-    name = Prompt.ask("\n[bold]Environment name[/bold]")
+    while True:
+        name = Prompt.ask("\n[bold]Environment name[/bold]")
+        taken = {p.stem for p in list_existing_specs()} | {p.stem for p in list_existing_agent_specs()}
+        if name in taken or container_exists(name):
+            console.print(
+                f"[red]'{name}' is already in use by an existing environment or agent — "
+                f"pick a different name.[/red]"
+            )
+            continue
+        break
 
     if template:
         version = template["version"]
@@ -257,8 +269,6 @@ def create_environment_wizard(console: Console) -> Path:
 
     ENV_DIR.mkdir(parents=True, exist_ok=True)
     spec_path = ENV_DIR / f"{name}.yaml"
-    if spec_path.exists():
-        console.print(f"[yellow]'{name}' already has a spec — overwriting it.[/yellow]")
     spec = {
         "name": name,
         "version": version,
