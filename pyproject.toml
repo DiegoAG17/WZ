@@ -12,7 +12,6 @@ dependencies = [
     "rich>=13.7",
     "pyyaml>=6.0",
     "textual>=0.60",
-    "textual-tty>=0.2.4",
 ]
 
 [project.scripts]

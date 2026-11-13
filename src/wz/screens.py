@@ -6,11 +6,9 @@ import string
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 
 import yaml
 from textual.app import ComposeResult
-from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
@@ -26,7 +24,6 @@ from textual.widgets import (
     Static,
 )
 from textual.widgets.option_list import Option
-from textual_tty import Terminal
 
 from wz.agents import (
     AGENT_DISTROS,
@@ -144,64 +141,12 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(event.button.id == "confirm")
 
 
-class ShellModeScreen(ModalScreen[str | None]):
-    """Asks how to connect: dismisses with 'inapp', 'external', or None
-    (cancelled). Shared by ConnectScreen and the environment/agent detail
-    screens' 'Shell in' action, so the choice is offered consistently
-    everywhere a shell can be opened."""
-
-    CSS = """
-    ShellModeScreen {
-        align: center middle;
-    }
-    #mode_box {
-        width: 56;
-        height: auto;
-        border: round $warning;
-        padding: 1 2;
-        background: $surface;
-    }
-    #mode_buttons {
-        height: auto;
-        align: right middle;
-        margin-top: 1;
-    }
-    """
-
-    def __init__(self, name: str) -> None:
-        super().__init__()
-        self.shell_name = name
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="mode_box"):
-            yield Static(f"[bold]Connect to '{self.shell_name}'[/bold] — how?")
-            with Horizontal(id="mode_buttons"):
-                yield Button("Cancel", id="cancel")
-                yield Button("New terminal tab", id="external")
-                yield Button("In-app terminal", id="inapp", variant="success")
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(None if event.button.id == "cancel" else event.button.id)
-
-
-def start_shell(screen: Screen, name: str, on_return: Callable[[], None] | None = None) -> None:
-    """Shared entry point for 'connect to a shell' from anywhere in the app
-    -- shows the mode choice, then either pushes ShellScreen (in-app, calling
-    on_return once it's popped) or launches a detached external terminal
-    (nothing to return to within wz, so on_return doesn't apply), notifying
-    the result either way."""
-
-    def handle_mode(mode: str | None) -> None:
-        if mode == "inapp":
-            if on_return is not None:
-                screen.app.push_screen(ShellScreen(name), callback=lambda _: on_return())
-            else:
-                screen.app.push_screen(ShellScreen(name))
-        elif mode == "external":
-            ok, message = launch_shell_in_new_terminal(name)
-            screen.notify(message, severity="information" if ok else "error")
-
-    screen.app.push_screen(ShellModeScreen(name), handle_mode)
+def start_shell(screen: Screen, name: str) -> None:
+    """Shared entry point for 'connect to a shell' from anywhere in the app:
+    always opens a new terminal tab (Diego found the in-app terminal not
+    good enough to keep as an option at all), notifying success/failure."""
+    ok, message = launch_shell_in_new_terminal(name)
+    screen.notify(message, severity="information" if ok else "error")
 
 
 # ---------------------------------------------------------------------------
@@ -297,66 +242,8 @@ class VersionsScreen(Screen):
 
 
 # ---------------------------------------------------------------------------
-# Connect (shell) -- an in-UI terminal, no suspend-to-plain-terminal
+# Connect (shell) -- always opens a new terminal tab, no in-app terminal
 # ---------------------------------------------------------------------------
-
-
-class ShellScreen(Screen):
-    """A real interactive shell inside the TUI itself, via textual-tty's
-    Terminal widget wrapping 'incus exec <name> -- bash'. F10 is a priority
-    binding so it reaches us even though the focused Terminal would otherwise
-    consume every key (including plain Escape, which a shell or an editor
-    running inside it legitimately needs) -- verified directly that a
-    priority binding still fires while the Terminal has focus.
-
-    Copy is the same story: Textual's normal drag-to-select + ctrl+c flow
-    (Screen.action_copy_text, built on OSC 52) never fires here -- verified
-    directly that the focused Terminal forwards ctrl+c to the shell as
-    SIGINT even with an active selection, since it needs every key for the
-    session. ctrl+shift+c (priority) sidesteps that, matching the same
-    convention real terminal emulators use for exactly this reason. Still
-    OSC 52 under the hood, which this project already found unreliable
-    across terminals once before (the admin-password copy feature) -- this
-    is the best available option for a shell that has to stay interactive,
-    but it depends on the terminal emulator actually supporting OSC 52."""
-
-    BINDINGS = [
-        Binding("f10", "app.pop_screen", "Back", priority=True),
-        Binding("ctrl+shift+c", "screen.copy_text", "Copy selection", priority=True),
-    ]
-
-    CSS = """
-    ShellScreen {
-        layout: vertical;
-    }
-    #shell_title {
-        height: auto;
-        padding: 0 1;
-        background: $panel;
-    }
-    #shell_terminal {
-        height: 1fr;
-    }
-    """
-
-    def __init__(self, name: str) -> None:
-        super().__init__()
-        self.shell_name = name
-
-    def compose(self) -> ComposeResult:
-        yield Static(
-            f"[bold]Shell: {self.shell_name}[/bold]  [dim](F10 to leave — drag to select text, "
-            f"ctrl+shift+c to copy)[/dim]",
-            id="shell_title",
-        )
-        yield Terminal(command=["incus", "exec", self.shell_name, "--", "bash"], id="shell_terminal")
-        yield Footer()
-
-    def on_mount(self) -> None:
-        self.query_one(Terminal).focus()
-
-    def on_terminal_process_exited(self, event: Terminal.ProcessExited) -> None:
-        self.app.pop_screen()
 
 
 class ConnectScreen(Screen):
@@ -866,7 +753,7 @@ class EnvironmentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "shell":
-            start_shell(self, self.env_name, on_return=self.refresh_actions)
+            start_shell(self, self.env_name)
 
         elif action == "retry":
             self.app.log_activity(f"Retrying install on '{self.env_name}'")
@@ -1217,7 +1104,7 @@ class AgentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "shell":
-            start_shell(self, self.agent_name, on_return=self.refresh_actions)
+            start_shell(self, self.agent_name)
 
         elif action == "retry" or action == "provision":
             self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")
