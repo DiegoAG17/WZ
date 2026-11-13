@@ -497,12 +497,12 @@ class EnvironmentsScreen(Screen):
 
         idx = 0
         if env_specs:
-            opts.add_option(Option("[black on #00ff41] ENVIRONMENTS [/black on #00ff41]", disabled=True))
+            opts.add_option(Option("[black on #99ff99] ENVIRONMENTS [/black on #99ff99]", disabled=True))
             for path in env_specs:
                 opts.add_option(Option(self._label_for(path), id=f"item-{idx}"))
                 idx += 1
         if agent_specs:
-            opts.add_option(Option("[black on #00ff41] AGENTS [/black on #00ff41]", disabled=True))
+            opts.add_option(Option("[black on #99ff99] AGENTS [/black on #99ff99]", disabled=True))
             for path in agent_specs:
                 opts.add_option(Option(self._label_for(path), id=f"item-{idx}"))
                 idx += 1
