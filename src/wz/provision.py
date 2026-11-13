@@ -170,6 +170,14 @@ else
     id_flag=""
 fi
 bash wazuh-install.sh -a ${id_flag}__DEV_FLAG__ || { echo WZ_FAILED:install; exit 1; }
+
+echo "== fixing dashboard startup ordering (avoids a one-time login race after reboot) =="
+mkdir -p /etc/systemd/system/wazuh-dashboard.service.d
+cat > /etc/systemd/system/wazuh-dashboard.service.d/wait-for-backend.conf <<'EOT'
+[Unit]
+After=wazuh-manager.service wazuh-indexer.service
+EOT
+systemctl daemon-reload
 __PASSWORD_BLOCK__
 echo WZ_DONE
 """
