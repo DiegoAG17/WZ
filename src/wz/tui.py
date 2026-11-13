@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 import yaml
 from collections import deque
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Click
 from textual.screen import Screen
 from textual.theme import Theme
@@ -184,6 +185,76 @@ def get_incus_version() -> str:
         return "?"
 
 
+def read_cpu_times() -> tuple[int, int]:
+    """(idle_jiffies, total_jiffies) from the first 'cpu' line of /proc/stat.
+    /proc/stat only exposes cumulative counters since boot, so CPU usage %
+    has to come from the delta between two readings, not a single snapshot
+    -- the standard technique for this on Linux."""
+    try:
+        with open("/proc/stat") as f:
+            parts = f.readline().split()
+        values = [int(v) for v in parts[1:]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return idle, sum(values)
+    except (OSError, ValueError, IndexError):
+        return 0, 0
+
+
+def read_cpu_temp_c() -> float | None:
+    """CPU package temperature via the 'sensors' CLI (lm_sensors) -- looks
+    specifically for the known CPU-package chip names (k10temp on AMD,
+    coretemp on Intel) rather than just grabbing the first temperature
+    found, since a host can have many sensors (GPU, NVMe, motherboard) and
+    those aren't 'the CPU temperature'. 'sensors -u' separates each chip
+    with a blank line (confirmed directly against real output), so each
+    block's first line is the chip name. Returns None (not a guessed
+    number) if sensors isn't installed or no matching chip is found --
+    confirmed directly which chip name shows up on a real machine
+    (k10temp/Tctl) rather than assumed from documentation."""
+    try:
+        out = subprocess.run(["sensors", "-u"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    for block in out.split("\n\n"):
+        lines = block.splitlines()
+        if not lines or not lines[0].startswith(("k10temp", "coretemp")):
+            continue
+        for line in lines[1:]:
+            if "_input" in line:
+                try:
+                    return float(line.split(":")[1].strip())
+                except (ValueError, IndexError):
+                    continue
+    return None
+
+
+def read_net_bytes() -> tuple[int, int]:
+    """(rx_bytes, tx_bytes) summed across every real interface from
+    /proc/net/dev, excluding loopback -- aggregated rather than naming one
+    specific interface (e.g. wlp14s0), since NIC names vary across
+    machines and a colleague running this tool may be on ethernet."""
+    rx = tx = 0
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f.readlines()[2:]:
+                iface, _, rest = line.partition(":")
+                if iface.strip() == "lo":
+                    continue
+                fields = rest.split()
+                if len(fields) >= 9:
+                    rx += int(fields[0])
+                    tx += int(fields[8])
+    except (OSError, ValueError):
+        pass
+    return rx, tx
+
+
+def format_rate_kbs(bytes_per_sec: float) -> str:
+    if bytes_per_sec >= 1024 * 1024:
+        return f"{bytes_per_sec / (1024 * 1024):.1f} MB/s"
+    return f"{bytes_per_sec / 1024:.0f} KB/s"
+
+
 # Status colors are fixed/semantic, not theme-driven -- they need to mean the
 # same thing (running/problem/stopped) regardless of which theme ("skin")
 # is active, so hardcoding them here is intentional, not an oversight the
@@ -247,20 +318,40 @@ NET_STATUS_LABEL = {
 }
 
 
-class ResourcePanel(Vertical):
-    """Host RAM + disk — the btop-style 'host' corner panel."""
+def temp_color(celsius: float) -> str:
+    """Generic thresholds (not chip-specific) -- fine for an at-a-glance
+    dashboard gauge, not meant to replace real thermal monitoring."""
+    if celsius >= 80:
+        return "red"
+    if celsius >= 60:
+        return "yellow"
+    return "#00ff41"
+
+
+class ResourcePanel(VerticalScroll):
+    """Host RAM/CPU/disk + network — the btop-style 'host' corner panel.
+    Scrollable (not plain Vertical) because the content now routinely
+    exceeds the available height at small terminal sizes (confirmed
+    directly: at 80x24 the panel's visible region is only 11 rows but the
+    content needs ~22) -- scrolling beats silently clipping real data."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.border_title = "1 host"
+        self.border_title = "host"
         self._ram_history: deque[float] = deque([0.0] * 40, maxlen=40)
+        self._cpu_history: deque[float] = deque([0.0] * 40, maxlen=40)
         self._incus_version = "?"
         self._net_status = "unknown"
+        self._prev_cpu_idle, self._prev_cpu_total = read_cpu_times()
+        self._prev_net_bytes = read_net_bytes()
+        self._prev_net_time = time.monotonic()
 
     def compose(self) -> ComposeResult:
         yield Static(id="host_text")
         yield Static("[dim]RAM history (last ~80s)[/dim]", id="ram_spark_label")
         yield Sparkline([], id="ram_spark", summary_function=max)
+        yield Static("[dim]CPU history (last ~80s)[/dim]", id="cpu_spark_label")
+        yield Sparkline([], id="cpu_spark", summary_function=max)
 
     def on_mount(self) -> None:
         self._incus_version = get_incus_version()
@@ -279,20 +370,46 @@ class ResourcePanel(Vertical):
         mem_fraction = (used_kb / total_kb) if total_kb else 0.0
         self._ram_history.append(mem_fraction * 100)
 
+        idle, total = read_cpu_times()
+        d_idle = idle - self._prev_cpu_idle
+        d_total = total - self._prev_cpu_total
+        cpu_fraction = (1 - d_idle / d_total) if d_total > 0 else 0.0
+        self._prev_cpu_idle, self._prev_cpu_total = idle, total
+        self._cpu_history.append(cpu_fraction * 100)
+
+        now = time.monotonic()
+        elapsed = max(now - self._prev_net_time, 0.001)
+        rx, tx = read_net_bytes()
+        prev_rx, prev_tx = self._prev_net_bytes
+        rx_rate = max(rx - prev_rx, 0) / elapsed
+        tx_rate = max(tx - prev_tx, 0) / elapsed
+        self._prev_net_bytes = (rx, tx)
+        self._prev_net_time = now
+
+        cpu_temp = read_cpu_temp_c()
+        temp_line = (
+            f"[dim]temp[/dim]   [{temp_color(cpu_temp)}]{cpu_temp:.0f}°C[/{temp_color(cpu_temp)}]\n"
+            if cpu_temp is not None else ""
+        )
+
         disk = shutil.disk_usage("/")
         disk_fraction = (disk.used / disk.total) if disk.total else 0.0
 
         text = (
             f"[bold cyan]RAM[/bold cyan]  {render_bar(mem_fraction)} {mem_fraction * 100:3.0f}%\n"
             f"      {used_kb / 1024 / 1024:.1f} / {total_kb / 1024 / 1024:.1f} GB\n\n"
+            f"[bold cyan]CPU[/bold cyan]  {render_bar(cpu_fraction)} {cpu_fraction * 100:3.0f}%\n"
+            f"{temp_line}\n"
             f"[bold cyan]Disk[/bold cyan] {render_bar(disk_fraction)} {disk_fraction * 100:3.0f}%\n"
             f"      {disk.used / (1024 ** 3):.0f} / {disk.total / (1024 ** 3):.0f} GB\n\n"
             f"[dim]uptime[/dim]  {format_uptime(read_uptime_seconds())}\n"
             f"[dim]incus[/dim]   {self._incus_version}\n"
-            f"[dim]net  [/dim]   {NET_STATUS_LABEL.get(self._net_status, self._net_status)}"
+            f"[dim]net  [/dim]   {NET_STATUS_LABEL.get(self._net_status, self._net_status)}\n"
+            f"[dim]traffic[/dim] ↓{format_rate_kbs(rx_rate)}  ↑{format_rate_kbs(tx_rate)}"
         )
         self.query_one("#host_text", Static).update(text)
         self.query_one("#ram_spark", Sparkline).data = list(self._ram_history)
+        self.query_one("#cpu_spark", Sparkline).data = list(self._cpu_history)
 
 
 def _read_agent_targets() -> tuple[list, list[str]]:
