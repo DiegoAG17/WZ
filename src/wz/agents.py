@@ -22,9 +22,28 @@ AGENT_DIR = Path.home() / "Escritorio" / "wz" / "agents"
 # provision.py (OS_DISTROS) so agents and environments never drift apart.
 AGENT_DISTROS = OS_DISTROS
 
+# Incus's bridge is dual-stack (assigns both an IPv4 and an fd42::/64 ULA
+# IPv6 address), so resolving '<environment>.incus' can return the IPv6
+# address. Wazuh's wazuh-authd/wazuh-remoted only bind 0.0.0.0 (confirmed
+# directly via 'ss -tlnp' on a real manager) -- an agent that resolves and
+# connects over IPv6 gets 'Unable to connect to enrollment service' forever,
+# even though the manager is up and the name resolves "successfully".
+# Disabling IPv6 inside the agent container forces DNS resolution down to
+# the IPv4 address the manager actually listens on. Verified end-to-end on
+# a real stuck agent: enrollment succeeded and it went Active within
+# seconds of this alone.
+_DISABLE_IPV6 = """echo "== disabling IPv6 (Incus's bridge is dual-stack; Wazuh's manager binds IPv4-only) =="
+cat > /etc/sysctl.d/99-wz-disable-ipv6.conf <<'SYSCTL_EOF'
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+SYSCTL_EOF
+sysctl -p /etc/sysctl.d/99-wz-disable-ipv6.conf >/dev/null || true
+"""
+
 APT_SCRIPT = """#!/bin/bash
 set -uo pipefail
 
+__DISABLE_IPV6__
 echo "== adding the Wazuh apt repo =="
 apt-get update -q || { echo WZ_FAILED:apt-update; exit 1; }
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl gnupg apt-transport-https || { echo WZ_FAILED:apt-deps; exit 1; }
@@ -47,6 +66,7 @@ echo WZ_DONE
 DNF_SCRIPT = """#!/bin/bash
 set -uo pipefail
 
+__DISABLE_IPV6__
 echo "== adding the Wazuh yum repo =="
 rpm --import https://packages.wazuh.com/key/GPG-KEY-WAZUH || { echo WZ_FAILED:gpg; exit 1; }
 cat > /etc/yum.repos.d/wazuh.repo <<'EOF'
@@ -73,6 +93,7 @@ echo WZ_DONE
 ZYPPER_SCRIPT = """#!/bin/bash
 set -uo pipefail
 
+__DISABLE_IPV6__
 echo "== adding the Wazuh zypper repo =="
 rpm --import https://packages.wazuh.com/key/GPG-KEY-WAZUH || { echo WZ_FAILED:gpg; exit 1; }
 cat > /etc/zypp/repos.d/wazuh.repo <<'EOF'
@@ -120,6 +141,7 @@ def list_existing_agent_specs() -> list[Path]:
 
 def render_agent_script(pkg_family: str, version: str, manager_ip: str) -> str:
     script = SCRIPT_BY_FAMILY[pkg_family]
+    script = script.replace("__DISABLE_IPV6__", _DISABLE_IPV6)
     script = script.replace("__TAG__", version)
     script = script.replace("__MANAGER_IP__", manager_ip)
     return script

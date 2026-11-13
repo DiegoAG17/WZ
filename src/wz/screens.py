@@ -734,6 +734,10 @@ class CreateEnvironmentScreen(Screen):
         if not name:
             status.update("[red]Environment name is required.[/red]")
             return
+        taken = {p.stem for p in list_existing_specs()} | {p.stem for p in list_existing_agent_specs()}
+        if name in taken or container_exists(name):
+            status.update(f"[red]'{name}' is already in use by an existing environment or agent — pick a different name.[/red]")
+            return
 
         specs = list_existing_specs()
         template_set = self.query_one("#template_choice", RadioSet) if specs else None
@@ -1290,6 +1294,10 @@ class AddAgentScreen(Screen):
         name = self.query_one("#name_input", Input).value.strip()
         if not name:
             status.update("[red]Agent name is required.[/red]")
+            return
+        taken = {p.stem for p in list_existing_agent_specs()} | {p.stem for p in list_existing_specs()}
+        if name in taken or container_exists(name):
+            status.update(f"[red]'{name}' is already in use by an existing agent or environment — pick a different name.[/red]")
             return
 
         distro_set = self.query_one("#distro_choice", RadioSet)
