@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import gzip
 import re
+import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -10,6 +13,8 @@ from rich.console import Console
 from wz.provision import (
     AGENT_MEMORY_DEFAULT,
     OS_DISTROS,
+    container_exists,
+    container_state,
     get_ip,
     host_run,
     launch_container,
@@ -131,6 +136,88 @@ def version_tuple(v: str) -> tuple[int, ...]:
 def agent_version_allowed(agent_version: str, manager_version: str) -> bool:
     """Wazuh's real constraint: agents may be older than the manager, never newer."""
     return version_tuple(agent_version) <= version_tuple(manager_version)
+
+
+# apt and the two rpm families (dnf/zypper) all point at the same two
+# physical repos -- yum is shared between dnf and zypper (both scripts above
+# use the identical baseurl), so there are really only two package indexes
+# to check, not three.
+_APT_PACKAGES_URL = "https://packages.wazuh.com/4.x/apt/dists/stable/main/binary-amd64/Packages"
+_YUM_REPOMD_URL = "https://packages.wazuh.com/4.x/yum/repodata/repomd.xml"
+
+
+def fetch_available_agent_versions(pkg_family: str) -> set[str]:
+    """Real, currently-published wazuh-agent versions for this package
+    family, read directly from Wazuh's own repo metadata.
+
+    This is deliberately NOT the same check used for environments
+    (versions.py fetches the wazuh/wazuh GitHub releases list) -- a Wazuh
+    version having a GitHub release doesn't mean its agent package has
+    actually been published. Confirmed directly: 5.0.0-rc2 has a real
+    GitHub release and the server installs fine (built from source via
+    wazuh-installation-assistant, which works off any git tag), but the
+    public apt/yum repos only go up to 4.14.10 -- there is no wazuh-agent
+    package for 5.0.0-rc2 anywhere yet, which is exactly what produced
+    'Package wazuh-agent is not available' deep in a background install."""
+    if pkg_family == "apt":
+        text = urllib.request.urlopen(_APT_PACKAGES_URL, timeout=15).read().decode(errors="replace")
+        versions = set()
+        current_package = None
+        for line in text.splitlines():
+            if line.startswith("Package: "):
+                current_package = line.split(": ", 1)[1].strip()
+            elif line.startswith("Version: ") and current_package == "wazuh-agent":
+                versions.add(line.split(": ", 1)[1].strip().split("-")[0])
+        return versions
+
+    # dnf and zypper: parse the yum repo's primary.xml.gz package metadata.
+    repomd = urllib.request.urlopen(_YUM_REPOMD_URL, timeout=15).read().decode()
+    m = re.search(r'<data type="primary">.*?<location href="([^"]+)"', repomd, re.S)
+    if not m:
+        return set()
+    primary_url = f"https://packages.wazuh.com/4.x/yum/{m.group(1)}"
+    raw = urllib.request.urlopen(primary_url, timeout=30).read()
+    root = ET.fromstring(gzip.decompress(raw).decode())
+    ns = {"c": "http://linux.duke.edu/metadata/common"}
+    versions = set()
+    for pkg in root.findall("c:package", ns):
+        name = pkg.find("c:name", ns)
+        if name is not None and name.text == "wazuh-agent":
+            v = pkg.find("c:version", ns)
+            if v is not None and v.attrib.get("ver"):
+                versions.add(v.attrib["ver"])
+    return versions
+
+
+def deregister_agent_from_manager(manager_name: str, agent_name: str) -> tuple[bool, str]:
+    """Removes agent_name's registration from manager_name's own agent
+    database via 'manage_agents -r', so destroying/recreating an agent
+    doesn't leave a stale Active/Disconnected entry on the manager forever.
+    Wazuh never does this on its own -- it only notices an agent stopped
+    sending heartbeats, it doesn't forget the registration. No-op (returns
+    True) if the manager isn't running or the agent was never actually
+    registered there -- neither is a failure worth blocking destroy over."""
+    if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
+        return True, "manager not running — nothing to clean up there"
+
+    rc, out = host_run(["incus", "exec", manager_name, "--", "/var/ossec/bin/agent_control", "-l"])
+    if rc != 0:
+        return False, out
+
+    agent_id = None
+    for line in out.splitlines():
+        m = re.search(r"ID:\s*(\d+),\s*Name:\s*" + re.escape(agent_name) + r",", line)
+        if m:
+            agent_id = m.group(1)
+            break
+    if agent_id is None:
+        return True, "agent was never registered on the manager"
+
+    rc, out = host_run([
+        "incus", "exec", manager_name, "--", "bash", "-c",
+        f"echo y | /var/ossec/bin/manage_agents -r {agent_id}",
+    ])
+    return (rc == 0 and "removed" in out.lower()), out
 
 
 def list_existing_agent_specs() -> list[Path]:

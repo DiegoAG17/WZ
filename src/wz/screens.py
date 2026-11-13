@@ -30,6 +30,8 @@ from wz.agents import (
     AGENT_DISTROS,
     agent_version_allowed,
     agent_provisioning_status,
+    deregister_agent_from_manager,
+    fetch_available_agent_versions,
     list_existing_agent_specs,
     retry_agent_provisioning,
     start_agent_provisioning,
@@ -1344,21 +1346,56 @@ class AddAgentScreen(Screen):
         else:
             memory_limit = AGENT_MEMORY_TIERS[memory_set.pressed_index][1]
 
-        spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version, memory_limit)
-        spec = yaml.safe_load(spec_path.read_text())
-        self.app.log_activity(f"Created agent '{name}' ({distro_label}) for '{environment_name}'")
-
         spinner = self.query_one("#agent_submit_spinner", LoadingIndicator)
         submit_btn = self.query_one("#agent_submit", Button)
 
-        def apply_submit(ok) -> None:
-            if ok:
-                self.app.log_activity(f"Provisioning agent '{name}'")
+        def blocking_check_and_provision():
+            # A Wazuh version having a GitHub release (what the manager's own
+            # version picker checks) doesn't mean its agent package actually
+            # exists -- confirmed directly: 5.0.0-rc2 has no published
+            # wazuh-agent package in apt or yum at all, which otherwise fails
+            # loudly but late, deep inside a background install script.
+            try:
+                available = fetch_available_agent_versions(pkg_family)
+            except Exception as e:
+                return ("check_failed", str(e))
+            if version not in available:
+                return ("not_available", available)
+            spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version, memory_limit)
+            spec = yaml.safe_load(spec_path.read_text())
+            ok = start_agent_provisioning(_DummyConsole(status), spec)
+            return ("provisioned", (spec_path, ok))
+
+        def apply_submit(result) -> None:
+            kind, payload = result
+            if kind == "check_failed":
+                status.update(
+                    f"[red]Couldn't check available agent package versions ({payload}) — "
+                    f"check your connection and try again.[/red]"
+                )
+            elif kind == "not_available":
+                available = payload
+                newest = (
+                    max(available, key=lambda v: tuple(int(p) for p in v.split(".") if p.isdigit()))
+                    if available else None
+                )
+                hint = f" The newest published {pkg_family} agent version is {newest}." if newest else ""
+                status.update(
+                    f"[red]wazuh-agent {version} isn't published in the {pkg_family} repo yet "
+                    f"(common right after a new/pre-release Wazuh version -- the server builds from "
+                    f"source so it isn't limited this way, but agents install from pre-built "
+                    f"packages).{hint}[/red]"
+                )
+            else:
+                spec_path, ok = payload
+                self.app.log_activity(f"Created agent '{name}' ({distro_label}) for '{environment_name}'")
+                if ok:
+                    self.app.log_activity(f"Provisioning agent '{name}'")
 
         run_in_background(
             self, status, spinner,
-            lambda: start_agent_provisioning(_DummyConsole(status), spec),
-            apply_submit, f"Spec saved: {spec_path}. Launching...", disable=(submit_btn,),
+            blocking_check_and_provision,
+            apply_submit, "Checking available agent package versions...", disable=(submit_btn,),
         )
 
 
@@ -1521,9 +1558,19 @@ class AgentDetailScreen(Screen):
                     else:
                         status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
 
+                def blocking_destroy():
+                    # Best-effort: Wazuh never forgets an agent registration
+                    # on its own (it only notices missed heartbeats), so
+                    # destroying the container without this leaves a stale
+                    # Active/Disconnected entry on the manager forever.
+                    deregister_agent_from_manager(self.spec["environment"], self.agent_name)
+                    return subprocess.run(
+                        ["incus", "delete", self.agent_name, "--force"], capture_output=True, text=True
+                    )
+
                 run_in_background(
                     self, status, spinner,
-                    lambda: subprocess.run(["incus", "delete", self.agent_name, "--force"], capture_output=True, text=True),
+                    blocking_destroy,
                     apply_destroy, "Destroying...", disable=(opts,),
                 )
 
