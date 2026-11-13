@@ -23,6 +23,7 @@ from wz.provision import (
 )
 from wz.screens import (
     AddAgentScreen,
+    ConnectScreen,
     CreateEnvironmentScreen,
     EnvironmentsScreen,
     HealthcheckScreen,
@@ -103,6 +104,16 @@ def get_incus_version() -> str:
         return p.stdout.strip() or "?"
     except Exception:
         return "?"
+
+
+def format_mem_gb(mem: float | None) -> str:
+    """Agents are usually well under 1GB -- '0.3 GB' loses precision that
+    '300 MB' doesn't, so switch units instead of just truncating."""
+    if mem is None:
+        return ""
+    if mem < 1:
+        return f"{mem * 1024:.0f} MB"
+    return f"{mem:.1f} GB"
 
 
 def render_bar(fraction: float, width: int = 18) -> str:
@@ -205,8 +216,7 @@ class EnvironmentsPanel(Static):
                 state = container_state(name)
                 if state == "RUNNING":
                     ip = get_ip(name) or ""
-                    mem = get_container_memory_gb(name)
-                    mem_text = f"{mem:.1f} GB" if mem is not None else ""
+                    mem_text = format_mem_gb(get_container_memory_gb(name))
                     lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]")
                     lines.append(f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]")
                 else:
@@ -228,7 +238,8 @@ class EnvironmentsPanel(Static):
             if container_exists(name):
                 state = container_state(name)
                 if state == "RUNNING":
-                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]  [dim]→ {target}[/dim]")
+                    mem_text = format_mem_gb(get_container_memory_gb(name))
+                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]  [dim]→ {target}[/dim]  [cyan]{mem_text}[/cyan]")
                 else:
                     lines.append(f"[yellow]●[/yellow] {name}  [dim](stopped, → {target})[/dim]")
             else:
@@ -347,6 +358,8 @@ class DashboardScreen(Screen):
             self.app.push_screen(EnvironmentsScreen())
         elif action == "agents":
             self.app.push_screen(AddAgentScreen())
+        elif action == "connect":
+            self.app.push_screen(ConnectScreen())
         elif action == "healthcheck":
             self.app.push_screen(HealthcheckScreen())
         elif action == "check_versions":

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
@@ -24,6 +25,7 @@ from textual.widgets import (
     Static,
 )
 from textual.widgets.option_list import Option
+from textual_tty import Terminal
 
 from wz.agents import (
     AGENT_DISTROS,
@@ -230,6 +232,112 @@ class VersionsScreen(Screen):
         save_versions(versions)
         self._populate(versions)
         status.update(f"[green]Updated — {len(versions)} versions cached.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# Connect (shell) -- an in-UI terminal, no suspend-to-plain-terminal
+# ---------------------------------------------------------------------------
+
+
+class ShellScreen(Screen):
+    """A real interactive shell inside the TUI itself, via textual-tty's
+    Terminal widget wrapping 'incus exec <name> -- bash'. F10 is a priority
+    binding so it reaches us even though the focused Terminal would otherwise
+    consume every key (including plain Escape, which a shell or an editor
+    running inside it legitimately needs) -- verified directly that a
+    priority binding still fires while the Terminal has focus."""
+
+    BINDINGS = [Binding("f10", "app.pop_screen", "Back", priority=True)]
+
+    CSS = """
+    ShellScreen {
+        layout: vertical;
+    }
+    #shell_title {
+        height: auto;
+        padding: 0 1;
+        background: $panel;
+    }
+    #shell_terminal {
+        height: 1fr;
+    }
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.shell_name = name
+
+    def compose(self) -> ComposeResult:
+        yield Static(f"[bold]Shell: {self.shell_name}[/bold]  [dim](type 'exit' or press F10 to leave)[/dim]", id="shell_title")
+        yield Terminal(command=["incus", "exec", self.shell_name, "--", "bash"], id="shell_terminal")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one(Terminal).focus()
+
+    def on_terminal_process_exited(self, event: Terminal.ProcessExited) -> None:
+        self.app.pop_screen()
+
+
+class ConnectScreen(Screen):
+    """Top-level 'Connect (shell / ssh)' menu: pick any RUNNING environment
+    or agent and get a real shell into it, in-UI, via ShellScreen. Stopped
+    ones aren't listed -- there's nothing to shell into."""
+
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #connect_list {
+        height: 18;
+    }
+    #connect_list > .option-list--option-highlighted {
+        background: #1a8033;
+        color: #d9ffd9;
+    }
+    #connect_list:focus > .option-list--option-highlighted {
+        background: #1a8033;
+        color: #d9ffd9;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static("[bold]Connect (shell)[/bold] — pick a running environment or agent")
+        yield OptionList(id="connect_list")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.refresh_list()
+
+    def refresh_list(self) -> None:
+        opts = self.query_one("#connect_list", OptionList)
+        opts.clear_options()
+        running_envs = [p.stem for p in list_existing_specs() if container_exists(p.stem) and container_state(p.stem) == "RUNNING"]
+        running_agents = [p.stem for p in list_existing_agent_specs() if container_exists(p.stem) and container_state(p.stem) == "RUNNING"]
+
+        if not running_envs and not running_agents:
+            opts.add_option(Option("(nothing running — start an environment or agent first)", disabled=True))
+            return
+
+        if running_envs:
+            opts.add_option(Option("[black on #00ff41] ENVIRONMENTS [/black on #00ff41]", disabled=True))
+            for name in running_envs:
+                opts.add_option(Option(name, id=f"shell-{name}"))
+        if running_agents:
+            opts.add_option(Option("[black on #00ff41] AGENTS [/black on #00ff41]", disabled=True))
+            for name in running_agents:
+                opts.add_option(Option(name, id=f"shell-{name}"))
+
+        for i in range(opts.option_count):
+            if not opts.get_option_at_index(i).disabled:
+                opts.highlighted = i
+                break
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id is None:
+            return
+        name = event.option_id.removeprefix("shell-")
+        self.app.push_screen(ShellScreen(name))
 
 
 # ---------------------------------------------------------------------------
@@ -674,10 +782,7 @@ class EnvironmentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "shell":
-            with self.app.suspend():
-                print(f"\nOpening a shell in '{self.env_name}' — type 'exit' or Ctrl+D to return.\n")
-                subprocess.run(["incus", "exec", self.env_name, "--", "bash"])
-            self.refresh_actions()
+            self.app.push_screen(ShellScreen(self.env_name), callback=lambda _: self.refresh_actions())
 
         elif action == "retry":
             self.app.log_activity(f"Retrying install on '{self.env_name}'")
@@ -1028,10 +1133,7 @@ class AgentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "shell":
-            with self.app.suspend():
-                print(f"\nOpening a shell in '{self.agent_name}' — type 'exit' or Ctrl+D to return.\n")
-                subprocess.run(["incus", "exec", self.agent_name, "--", "bash"])
-            self.refresh_actions()
+            self.app.push_screen(ShellScreen(self.agent_name), callback=lambda _: self.refresh_actions())
 
         elif action == "retry" or action == "provision":
             self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")
