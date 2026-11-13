@@ -178,7 +178,7 @@ class LogScreen(Screen):
         self._shown = 0
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static(f"[bold]Install log: {self.log_name}[/bold]  [dim](updates live — esc to go back)[/dim]")
         yield RichLog(id="log_view", wrap=True, markup=False, auto_scroll=True)
         yield Footer()
@@ -204,7 +204,7 @@ class HealthcheckScreen(Screen):
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield DataTable(id="hc_table")
         yield Static(id="hc_fixes")
         yield Footer()
@@ -251,7 +251,7 @@ class VersionsScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static("[bold]Wazuh versions[/bold] (cached locally; refresh to check GitHub)")
         yield OptionList(id="versions_list")
         yield Button("Check for new versions online", id="refresh_versions")
@@ -314,7 +314,7 @@ class ConnectScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static("[bold]Connect (shell)[/bold] — pick a running environment or agent")
         yield OptionList(id="connect_list")
         yield Footer()
@@ -388,7 +388,7 @@ class SnapshotsScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static("[bold]Snapshots[/bold] — pick an environment or agent")
         yield OptionList(id="snapshot_targets")
         yield Footer()
@@ -488,7 +488,7 @@ class SnapshotManageScreen(Screen):
         self.instance_name = name
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static(f"[bold]Snapshots: {self.instance_name}[/bold]")
         yield Button("+ Create new snapshot", id="create_snap", variant="success")
         yield OptionList(id="snap_list")
@@ -613,7 +613,7 @@ class CreateEnvironmentScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         with VerticalScroll():
             specs = list_existing_specs()
             if specs:
@@ -854,7 +854,7 @@ class EnvironmentsMenuScreen(Screen):
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static("[bold]Environments[/bold]")
         yield OptionList("Create environment", "Manage environments", id="env_menu")
         yield Footer()
@@ -873,7 +873,7 @@ class AgentsMenuScreen(Screen):
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static("[bold]Agents[/bold]")
         yield OptionList("Add agent", "Manage agents", id="agents_menu")
         yield Footer()
@@ -927,7 +927,7 @@ class EnvironmentsScreen(Screen):
             title = "[bold]Manage environments[/bold] — select one"
         else:
             title = "[bold]Manage agents[/bold] — select one"
-        yield Header()
+        yield Header(icon="")
         yield Static(title)
         yield OptionList(id="env_list")
         yield Footer()
@@ -1016,7 +1016,7 @@ class EnvironmentDetailScreen(Screen):
         self.env_name = self.spec["name"]
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static(id="detail_title")
         yield OptionList(id="detail_actions")
         yield LoadingIndicator(id="detail_spinner")
@@ -1244,7 +1244,7 @@ class AddAgentScreen(Screen):
     """
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         with VerticalScroll():
             self._environments = _running_environments()
             if not self._environments:
@@ -1424,7 +1424,7 @@ class AgentDetailScreen(Screen):
         self.agent_name = self.spec["name"]
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        yield Header(icon="")
         yield Static(id="agent_title")
         yield OptionList(id="agent_actions")
         yield LoadingIndicator(id="agent_detail_spinner")

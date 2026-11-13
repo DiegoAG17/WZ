@@ -5,9 +5,12 @@ import subprocess
 import yaml
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.events import Click
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
@@ -25,13 +28,40 @@ from wz.provision import (
     provisioning_status,
 )
 from wz.screens import (
+    AgentDetailScreen,
     AgentsMenuScreen,
     ConnectScreen,
+    EnvironmentDetailScreen,
     EnvironmentsMenuScreen,
     HealthcheckScreen,
+    SnapshotManageScreen,
     SnapshotsScreen,
     VersionsScreen,
 )
+
+
+class ClickableLines(Static):
+    """A Static panel whose text is built line-by-line, where specific lines
+    can navigate somewhere on click. Tracks a line-number -> callback map
+    rebuilt on every refresh. Known limitation: if a logical line wraps to
+    more than one screen row (a long name in a narrow column), only its
+    first row stays clickable -- acceptable here since names are short and
+    the menu is always a working fallback, not engineering around for a
+    dashboard convenience click."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._line_actions: dict[int, Callable[[], None]] = {}
+
+    def update_lines(self, lines: list[tuple[str, Callable[[], None] | None]]) -> None:
+        self._line_actions = {i: action for i, (_, action) in enumerate(lines) if action is not None}
+        self.update("\n".join(text for text, _ in lines))
+
+    def on_click(self, event: Click) -> None:
+        action = self._line_actions.get(event.y)
+        if action:
+            action()
+
 
 MENU_ITEMS = [
     ("Environments", "environments"),
@@ -279,9 +309,10 @@ def _read_agent_targets() -> tuple[list, list[str]]:
     return agent_specs, targets
 
 
-class EnvironmentsPanel(Static):
+class EnvironmentsPanel(ClickableLines):
     """Environments only -- agents have their own AgentsPanel now, so this
-    stays focused on one concept per panel instead of mixing both."""
+    stays focused on one concept per panel instead of mixing both. Clicking
+    an environment's row(s) opens its detail/management screen directly."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -294,7 +325,7 @@ class EnvironmentsPanel(Static):
     def refresh_envs(self) -> None:
         specs = list_existing_specs()
         _, agent_targets = _read_agent_targets()
-        lines = []
+        lines: list[tuple[str, Callable[[], None] | None]] = []
 
         total_kb, _ = read_meminfo()
         env_total_gb = 0.0
@@ -305,14 +336,15 @@ class EnvironmentsPanel(Static):
                     env_total_gb += mem
         host_total_gb = total_kb / 1024 / 1024 if total_kb else 0
         pct = (env_total_gb / host_total_gb * 100) if host_total_gb else 0
-        lines.append(f"[bold]Wazuh total:[/bold] {env_total_gb:.1f} GB RAM ({pct:.0f}% of host)")
-        lines.append("[dim](disk breakdown needs btrfs quotas — not enabled)[/dim]")
-        lines.append("")
+        lines.append((f"[bold]Wazuh total:[/bold] {env_total_gb:.1f} GB RAM ({pct:.0f}% of host)", None))
+        lines.append(("[dim](disk breakdown needs btrfs quotas — not enabled)[/dim]", None))
+        lines.append(("", None))
 
         if not specs:
-            lines.append("[dim](none yet)[/dim]")
+            lines.append(("[dim](none yet)[/dim]", None))
         for path in specs:
             name = path.stem
+            open_detail = lambda p=path: self.app.push_screen(EnvironmentDetailScreen(p))
             try:
                 spec = yaml.safe_load(path.read_text())
                 os_version = f"{spec.get('distro_label', '?')}, v{spec.get('version', '?')}"
@@ -333,19 +365,23 @@ class EnvironmentsPanel(Static):
                     if snap_count:
                         extras.append(f"{snap_count} snapshot{'s' if snap_count != 1 else ''}")
                     extra_text = f"  [dim]· {', '.join(extras)}[/dim]" if extras else ""
-                    lines.append(f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]({os_version})[/dim]{extra_text}")
-                    lines.append(f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]")
+                    lines.append((f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]({os_version})[/dim]{extra_text}", open_detail))
+                    lines.append((f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]", open_detail))
                 else:
-                    lines.append(f"[red]●[/red] {name}  [dim]({os_version}, stopped)[/dim]")
+                    lines.append((f"[red]●[/red] {name}  [dim]({os_version}, stopped)[/dim]", open_detail))
             else:
-                lines.append(f"[dim]○ {name}  ({os_version}, spec only)[/dim]")
-        self.update("\n".join(lines))
+                lines.append((f"[dim]○ {name}  ({os_version}, spec only)[/dim]", open_detail))
+        self.update_lines(lines)
 
 
-class AgentsPanel(Static):
+class AgentsPanel(ClickableLines):
     """Agents only -- split out of the old combined EnvironmentsPanel so
     environments and agents each get their own clearly-labeled space,
-    matching the same split now used in the main menu."""
+    matching the same split now used in the main menu. Grouped by the
+    environment each agent is enrolled against (environment name as a
+    section header) instead of a per-row '→ env' suffix. Clicking an agent
+    opens its detail screen; clicking an environment header opens that
+    environment's detail screen (if its spec still exists)."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -357,30 +393,49 @@ class AgentsPanel(Static):
 
     def refresh_agents(self) -> None:
         agent_specs, agent_targets = _read_agent_targets()
-        lines = []
-        if not agent_specs:
-            lines.append("[dim](none yet)[/dim]")
+        env_order = [p.stem for p in list_existing_specs()]
+        env_paths = {p.stem: p for p in list_existing_specs()}
+        groups: dict[str, list[Path]] = {}
         for path, target in zip(agent_specs, agent_targets):
-            name = path.stem
-            if container_exists(name):
-                state = container_state(name)
-                if state == "RUNNING":
-                    status_word, color = status_dot(name)
-                    note = f"  [dim]({status_word})[/dim]" if status_word != "running" else ""
-                    mem_text = format_mem_gb(get_container_memory_gb(name))
-                    lines.append(f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]→ {target}[/dim]  [cyan]{mem_text}[/cyan]")
+            groups.setdefault(target, []).append(path)
+        ordered_envs = [e for e in env_order if e in groups] + sorted(e for e in groups if e not in env_order)
+
+        lines: list[tuple[str, Callable[[], None] | None]] = []
+        if not agent_specs:
+            lines.append(("[dim](none yet)[/dim]", None))
+        for env_name in ordered_envs:
+            env_path = env_paths.get(env_name)
+            open_env = (lambda p=env_path: self.app.push_screen(EnvironmentDetailScreen(p))) if env_path else None
+            lines.append((f"[bold]{env_name}[/bold]", open_env))
+            for path in groups[env_name]:
+                name = path.stem
+                open_detail = lambda p=path: self.app.push_screen(AgentDetailScreen(p))
+                try:
+                    version = yaml.safe_load(path.read_text()).get("version", "?")
+                except Exception:
+                    version = "?"
+                if container_exists(name):
+                    state = container_state(name)
+                    if state == "RUNNING":
+                        status_word, color = status_dot(name)
+                        note = f"  [dim]({status_word})[/dim]" if status_word != "running" else ""
+                        mem_text = format_mem_gb(get_container_memory_gb(name))
+                        lines.append((f"  [bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim](v{version})[/dim]  [cyan]{mem_text}[/cyan]", open_detail))
+                    else:
+                        lines.append((f"  [red]●[/red] {name}  [dim](v{version}, stopped)[/dim]", open_detail))
                 else:
-                    lines.append(f"[red]●[/red] {name}  [dim](stopped, → {target})[/dim]")
-            else:
-                lines.append(f"[dim]○ {name}  (spec only, → {target})[/dim]")
-        self.update("\n".join(lines))
+                    lines.append((f"  [dim]○ {name}  (v{version}, spec only)[/dim]", open_detail))
+        self.update_lines(lines)
 
 
-class SnapshotsSummaryPanel(Static):
-    """Snapshot counts + most recent age per environment -- this had zero
-    visibility on the dashboard before, only reachable by opening the
-    Snapshots screen for one environment at a time. Polls slower than the
-    other panels (snapshots don't change by themselves) and only looks at
+class SnapshotsSummaryPanel(ClickableLines):
+    """Snapshot list per environment -- grouped the same way AgentsPanel
+    groups agents (environment name as header). Stays completely empty when
+    there are no snapshots anywhere yet, rather than listing every
+    environment with 'no snapshots' -- this panel earns its space only once
+    there's something to show. Clicking a header or a snapshot opens that
+    instance's snapshot management screen. Polls slower than the other
+    panels (snapshots don't change by themselves) and only looks at
     environments, since that's where the real multi-GB Wazuh state lives."""
 
     def __init__(self, **kwargs) -> None:
@@ -393,19 +448,17 @@ class SnapshotsSummaryPanel(Static):
 
     def refresh_snapshots(self) -> None:
         containers = [p.stem for p in list_existing_specs() if container_exists(p.stem)]
-        if not containers:
-            self.update("[dim](no environments yet)[/dim]")
-            return
-        lines = []
+        lines: list[tuple[str, Callable[[], None] | None]] = []
         for name in containers:
             snaps = list_snapshots(name)
-            if snaps:
-                latest = format_relative_time(snaps[0]["taken_at"])
-                count = len(snaps)
-                lines.append(f"[bold]{name}[/bold]  {count} snapshot{'s' if count != 1 else ''}  [dim](latest: {latest})[/dim]")
-            else:
-                lines.append(f"[dim]{name}  no snapshots[/dim]")
-        self.update("\n".join(lines))
+            if not snaps:
+                continue
+            open_manage = lambda n=name: self.app.push_screen(SnapshotManageScreen(n))
+            lines.append((f"[bold]{name}[/bold]", open_manage))
+            for snap in snaps:
+                when = format_relative_time(snap["taken_at"])
+                lines.append((f"  {snap['name']}  [dim]({when})[/dim]", open_manage))
+        self.update_lines(lines)
 
 
 class ActivityFeed(RichLog):
