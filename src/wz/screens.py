@@ -21,6 +21,7 @@ from textual.widgets import (
     OptionList,
     RadioButton,
     RadioSet,
+    RichLog,
     Static,
 )
 from textual.widgets.option_list import Option
@@ -48,13 +49,14 @@ from wz.provision import (
     container_exists,
     container_state,
     extract_installer_password,
-    follow_provision_log,
     get_bridge_network,
     get_ip,
     launch_shell_in_new_terminal,
     parse_custom_memory,
     provisioning_status,
+    read_provision_log,
     retry_provisioning,
+    show_password_in_new_terminal,
     start_container,
     start_provisioning,
     stop_container,
@@ -147,6 +149,44 @@ def start_shell(screen: Screen, name: str) -> None:
     good enough to keep as an option at all), notifying success/failure."""
     ok, message = launch_shell_in_new_terminal(name)
     screen.notify(message, severity="information" if ok else "error")
+
+
+class LogScreen(Screen):
+    """Live-tails /root/provision.log in-UI -- polls the whole log every
+    second and writes only the lines not already shown, same pattern as the
+    dashboard's ActivityFeed. No subprocess/PTY needed here (unlike the
+    shell case): this is just scrolling text, which RichLog already does
+    natively, so there was never a reason to suspend out for this one."""
+
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #log_view {
+        height: 1fr;
+    }
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.log_name = name
+        self._shown = 0
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(f"[bold]Install log: {self.log_name}[/bold]  [dim](updates live — esc to go back)[/dim]")
+        yield RichLog(id="log_view", wrap=True, markup=False, auto_scroll=True)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.set_interval(1.0, self.poll)
+        self.poll()
+
+    def poll(self) -> None:
+        lines = read_provision_log(self.log_name).splitlines()
+        log = self.query_one("#log_view", RichLog)
+        for line in lines[self._shown:]:
+            log.write(line)
+        self._shown = len(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -690,7 +730,7 @@ class EnvironmentDetailScreen(Screen):
         if exists and state == "RUNNING":
             self._actions.append(("Check install status", "status"))
             self._actions.append(("Copy admin password", "copy_password"))
-            self._actions.append(("View install log (live, Ctrl+C to stop)", "log"))
+            self._actions.append(("View install log (live)", "log"))
             if provisioning_status(self.env_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
             self._actions.append(("Shell in", "shell"))
@@ -737,20 +777,11 @@ class EnvironmentDetailScreen(Screen):
             if not password:
                 status.update("[yellow]No password known yet — check install status first.[/yellow]")
             else:
-                # Suspend to a plain terminal — mouse text-selection doesn't work
-                # reliably inside the TUI (it captures mouse events), but works
-                # normally here. Only username/password, no IP/URL clutter.
-                with self.app.suspend():
-                    print("\nUser:      admin")
-                    print(f"Password:  {password}")
-                    print("\nSelect the password above with your mouse to copy it normally.")
-                    input("\nPress Enter to return to wz...")
+                ok, message = show_password_in_new_terminal(self.env_name, "admin", password)
+                status.update(f"[green]{message}[/green]" if ok else f"[red]{message}[/red]")
 
         elif action == "log":
-            with self.app.suspend():
-                print(f"\nFollowing /root/provision.log on '{self.env_name}' — Ctrl+C to stop.\n")
-                follow_provision_log(self.env_name)
-            self.refresh_actions()
+            self.app.push_screen(LogScreen(self.env_name), callback=lambda _: self.refresh_actions())
 
         elif action == "shell":
             start_shell(self, self.env_name)
@@ -1056,7 +1087,7 @@ class AgentDetailScreen(Screen):
         self._actions: list[tuple[str, str]] = []
         if exists and state == "RUNNING":
             self._actions.append(("Check install status", "status"))
-            self._actions.append(("View install log (live, Ctrl+C to stop)", "log"))
+            self._actions.append(("View install log (live)", "log"))
             if agent_provisioning_status(self.agent_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
             self._actions.append(("Shell in", "shell"))
@@ -1098,10 +1129,7 @@ class AgentDetailScreen(Screen):
                 status.update(f"[yellow]{result}[/yellow]{ip_note}")
 
         elif action == "log":
-            with self.app.suspend():
-                print(f"\nFollowing /root/provision.log on '{self.agent_name}' — Ctrl+C to stop.\n")
-                follow_provision_log(self.agent_name)
-            self.refresh_actions()
+            self.app.push_screen(LogScreen(self.agent_name), callback=lambda _: self.refresh_actions())
 
         elif action == "shell":
             start_shell(self, self.agent_name)

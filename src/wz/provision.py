@@ -485,6 +485,15 @@ def tail_provision_log(name: str, lines: int = 20) -> str:
     return out if rc == 0 else "(log not available yet)"
 
 
+def read_provision_log(name: str) -> str:
+    """Whole log, not just a tail -- these are small text files, so fetching
+    all of it each poll (for the in-UI live log viewer) is cheap and avoids
+    the line-count bookkeeping going stale once a growing log outgrows a
+    fixed tail window."""
+    rc, out = host_run(["incus", "exec", name, "--", "cat", "/root/provision.log"])
+    return out if rc == 0 else ""
+
+
 def follow_provision_log(name: str) -> None:
     """Stream the log live (like tail -f) until the user interrupts with Ctrl+C."""
     proc = subprocess.Popen(["incus", "exec", name, "--", "tail", "-n", "20", "-f", "/root/provision.log"])
@@ -515,13 +524,12 @@ EXTERNAL_TERMINAL_BUILDERS = [
 ]
 
 
-def launch_shell_in_new_terminal(name: str) -> tuple[bool, str]:
-    """Opens 'incus exec <name> -- bash' in a new tab/window of whichever
+def _launch_in_new_terminal(shell_cmd: str, title: str) -> tuple[bool, str]:
+    """Shared by launch_shell_in_new_terminal() and
+    show_password_in_new_terminal() -- detects and launches whichever
     supported terminal emulator is actually installed, fully detached from
     wz (start_new_session=True) so it keeps running independently of this
     process and isn't killed if wz exits."""
-    shell_cmd = f"incus exec {shlex.quote(name)} -- bash"
-    title = f"wz: {name}"
     for binary, build_args in EXTERNAL_TERMINAL_BUILDERS:
         if not shutil.which(binary):
             continue
@@ -535,6 +543,28 @@ def launch_shell_in_new_terminal(name: str) -> tuple[bool, str]:
             )
         except OSError as e:
             return False, f"Failed to launch {binary}: {e}"
-        return True, f"Opened '{name}' in a new {binary} tab."
+        return True, f"Opened in a new {binary} tab."
     tried = ", ".join(b for b, _ in EXTERNAL_TERMINAL_BUILDERS)
     return False, f"No supported terminal emulator found (tried: {tried})."
+
+
+def launch_shell_in_new_terminal(name: str) -> tuple[bool, str]:
+    """Opens 'incus exec <name> -- bash' in a new terminal tab."""
+    ok, message = _launch_in_new_terminal(f"incus exec {shlex.quote(name)} -- bash", f"wz: {name}")
+    return ok, (f"Opened '{name}' in a new terminal tab." if ok else message)
+
+
+def show_password_in_new_terminal(name: str, username: str, password: str) -> tuple[bool, str]:
+    """Opens a new terminal tab that just prints the username/password and
+    waits for Enter -- lets mouse text-selection work normally (it doesn't
+    reliably inside the TUI, which captures mouse events for its own widgets).
+    Password/username are shell-quoted; Wazuh's own password policy only
+    allows symbols from '.*+?-' (no quotes/backslashes), but quoting
+    defensively costs nothing and doesn't rely on that holding forever."""
+    display_cmd = (
+        f"echo; echo User: {shlex.quote(username)}; echo Password: {shlex.quote(password)}; echo; "
+        f"echo 'Select the password above with your mouse to copy it.'; "
+        f"read -p 'Press Enter to close...'"
+    )
+    ok, message = _launch_in_new_terminal(display_cmd, f"wz: {name} password")
+    return ok, (f"Password for '{name}' opened in a new terminal tab." if ok else message)
