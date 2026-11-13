@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Click
 from textual.screen import Screen
 from textual.theme import Theme
@@ -59,7 +59,18 @@ class ClickableLines(Static):
         self.update("\n".join(text for text, _ in lines))
 
     def on_click(self, event: Click) -> None:
-        action = self._line_actions.get(event.y)
+        # event.y is relative to this widget's full border box (confirmed
+        # directly: clicking at a known absolute screen row produced
+        # event.y == that row minus self.region.y, i.e. it includes the
+        # border+padding inset) -- but _line_actions keys are content-line
+        # indices (0 = first line of actual text), so the border+padding
+        # gutter has to be subtracted before the lookup. Without this,
+        # every click landed 2 rows "high" of the line actually clicked
+        # (1 border + 1 padding row), so real mouse clicks never matched
+        # anything -- only an accidental offset in the original headless
+        # Pilot test made it look like it worked.
+        content_y = event.y - (self.content_region.y - self.region.y)
+        action = self._line_actions.get(content_y)
         if action:
             action()
 
@@ -328,13 +339,16 @@ def temp_color(celsius: float) -> str:
     return "#00ff41"
 
 
-class ResourcePanel(Vertical):
+class ResourcePanel(VerticalScroll):
     """Host RAM/CPU/disk + network — the btop-style 'host' corner panel.
-    Plain Vertical, no scrollbar -- Diego explicitly wants this panel fully
-    visible with no scroll. Fits at 80x24 now that ServicesPanel (its
-    column-sibling) shrank to height:auto, freeing almost all of the
-    column's height for this panel, plus trimming two redundant caption
-    lines and shortening the longest status string."""
+    Diego wants this panel and ServicesPanel each getting ~half the column
+    (not host dominating it), which at smaller terminal sizes means this
+    panel's content genuinely doesn't fit in the space it's given no matter
+    how much is trimmed (measured directly: ~22 content rows needed vs ~11
+    available at 80x24 with a true 50/50 split). Scrollable so that excess
+    is reachable instead of silently clipped -- the scrollbar only actually
+    appears when there isn't enough room, which stops being the case at
+    reasonably sized terminals (confirmed fits with no scrollbar by 160x50)."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -665,8 +679,12 @@ class DashboardScreen(Screen):
         border: round $primary;
         padding: 1;
     }
-    #left Static, #left Sparkline {
+    #left Static {
         margin-top: 1;
+    }
+    #left Sparkline {
+        margin-top: 1;
+        height: 3;
     }
     #activity {
         height: 1fr;
@@ -689,8 +707,7 @@ class DashboardScreen(Screen):
         height: auto;
     }
     #services {
-        height: auto;
-        max-height: 8;
+        height: 1fr;
         border: round $primary;
         padding: 0 1;
     }
