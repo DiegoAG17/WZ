@@ -115,17 +115,36 @@ OS_DISTROS: list[tuple[str, str, str]] = [
 # own -id/--install-dependencies flag (below) handles everything else it
 # needs (gawk, gnupg, etc.) per-distro, so we don't have to hardcode those
 # package names ourselves for every package manager.
+# The extra packages beyond curl/tar/ca-certificates are here (not left to
+# -id/--install-dependencies below) because Wazuh's own offline-installation
+# mode (-of, used with a golden image) checks every component's dependencies
+# by exact package name upfront and refuses to run at all if any are
+# missing -- confirmed directly from installVariables.sh's own dependency
+# arrays (wia/wazuh/indexer/dashboard _apt_dependencies, unioned here):
+# gawk, procps, apt-transport-https, libcap2-bin, gnupg, debconf, adduser,
+# openssl, lsof. Unlike -id, offline mode never auto-installs anything
+# itself (consistent with genuinely air-gapped use), so these have to
+# already be present before wazuh-install.sh -of ever runs. Harmless to
+# always install them even on a non-offline install, so this isn't
+# conditional on whether a golden image is in use. The dnf/zypper lists are
+# the equivalent union from the _yum_dependencies arrays, but -of has only
+# been verified end-to-end against apt -- the offline check looks for the
+# literal package name "gnupg", which on RPM-based distros is usually
+# "gnupg2" instead, so offline installs on Rocky/Alma/CentOS/openSUSE may
+# need another round once actually tried.
 DEPS_INSTALL_BY_FAMILY = {
     "apt": (
         "apt-get update -q || { echo WZ_FAILED:apt-update; exit 1; }\n"
-        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl tar ca-certificates "
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl tar ca-certificates gawk procps "
+        "apt-transport-https libcap2-bin gnupg debconf adduser openssl lsof "
         "|| { echo WZ_FAILED:apt-install; exit 1; }"
     ),
     "dnf": (
-        "dnf install -y -q curl tar ca-certificates || { echo WZ_FAILED:dnf-install; exit 1; }"
+        "dnf install -y -q curl tar ca-certificates gawk procps-ng libcap gnupg2 openssl lsof "
+        "|| { echo WZ_FAILED:dnf-install; exit 1; }"
     ),
     "zypper": (
-        "zypper --non-interactive install curl tar ca-certificates "
+        "zypper --non-interactive install curl tar ca-certificates gawk procps libcap-progs gpg2 openssl lsof "
         "|| { echo WZ_FAILED:zypper-install; exit 1; }"
     ),
 }
@@ -148,6 +167,7 @@ DIR=$(tar tzf assistant.tar.gz | head -1 | cut -d/ -f1)
 tar xzf assistant.tar.gz || { echo WZ_FAILED:extract; exit 1; }
 cd "${DIR}" || { echo WZ_FAILED:cd; exit 1; }
 
+__OFFLINE_COPY__
 echo "== building the installer, pinned to this exact version =="
 bash builder.sh -i || { echo WZ_FAILED:build-installer; exit 1; }
 bash builder.sh -p || { echo WZ_FAILED:build-passwords-tool; exit 1; }
@@ -169,7 +189,7 @@ if echo "${help_text}" | grep -qE -- '-id,'; then
 else
     id_flag=""
 fi
-bash wazuh-install.sh -a ${id_flag}__DEV_FLAG__ || { echo WZ_FAILED:install; exit 1; }
+bash wazuh-install.sh -a ${id_flag}__DEV_FLAG____OFFLINE_FLAG__ || { echo WZ_FAILED:install; exit 1; }
 
 echo "== fixing dashboard startup ordering (avoids a one-time login race after reboot) =="
 mkdir -p /etc/systemd/system/wazuh-dashboard.service.d
@@ -191,7 +211,9 @@ systemctl restart wazuh-manager filebeat wazuh-dashboard || { echo WZ_FAILED:res
 """
 
 
-def _render_script(version: str, admin_password: str | None, pkg_family: str) -> str:
+def _render_script(
+    version: str, admin_password: str | None, pkg_family: str, use_offline_bundle: bool = False
+) -> str:
     script = PROVISION_SCRIPT_TEMPLATE
     script = script.replace("__DEPS_INSTALL__", DEPS_INSTALL_BY_FAMILY[pkg_family])
     script = script.replace("__REPO__", INSTALLER_REPO)
@@ -203,6 +225,24 @@ def _render_script(version: str, admin_password: str | None, pkg_family: str) ->
     # bucket alone, which is where those packages actually live.
     dev_flag = " -d" if "-" in version else ""
     script = script.replace("__DEV_FLAG__", dev_flag)
+    # Golden-image fast path: a pre-downloaded offline bundle (see
+    # prepare_golden_image below) has already been pushed to
+    # /root/wazuh-offline.tar.gz by the caller -- copy it into this
+    # installer's own directory under the exact name/location
+    # wazuh-offline-installation.sh expects (base_path/wazuh-offline.tar.gz,
+    # confirmed directly from installVariables.sh), then pass Wazuh's own
+    # -of/--offline-installation flag so wazuh-install.sh -a installs from
+    # it instead of downloading the packages fresh over the network. This is
+    # Wazuh's own documented offline-install mechanism, not a workaround --
+    # the actual install (certs, hostname, machine-id, passwords) still runs
+    # completely fresh every time, only the package DOWNLOAD is skipped.
+    script = script.replace(
+        "__OFFLINE_COPY__",
+        'echo "== using the cached offline package bundle =="\n'
+        "cp /root/wazuh-offline.tar.gz ./wazuh-offline.tar.gz || { echo WZ_FAILED:offline-copy; exit 1; }\n"
+        if use_offline_bundle else "",
+    )
+    script = script.replace("__OFFLINE_FLAG__", " -of" if use_offline_bundle else "")
     if admin_password:
         block = PASSWORD_BLOCK_TEMPLATE.replace("__ADMIN_PASSWORD__", shlex.quote(admin_password))
     else:
@@ -404,6 +444,137 @@ def launch_container(
     return True
 
 
+# Golden-image caching (environments only -- agents install a single ~13MB
+# package in under a minute already, confirmed directly from a real install
+# log, so there's nothing worth caching there). Deliberately scoped to just
+# the package DOWNLOAD, not a fully-installed Wazuh clone: confirmed
+# directly that Wazuh's own certs embed the container's hostname/IP as
+# CN/SAN, so publishing a fully-installed container as a reusable image and
+# cloning it under a new name would ship wrong certs and a duplicated
+# machine-id. Caching the download only (via Wazuh's own documented
+# -dw/-of offline-install flags) has none of that risk -- the real install
+# still runs fully fresh every time.
+GOLDEN_IMAGE_CACHE_DIR = Path.home() / "Escritorio" / "wz" / ".cache" / "golden-images"
+
+
+def golden_image_path(version: str, pkg_family: str) -> Path:
+    """Wazuh's own -dw/--download-wazuh flag only distinguishes deb vs rpm
+    (not individual distros -- rpm covers both dnf and zypper families), so
+    the cache key is just (version, archive type), not every OS combo."""
+    archive_type = "deb" if pkg_family == "apt" else "rpm"
+    return GOLDEN_IMAGE_CACHE_DIR / f"wazuh-offline-{version}-{archive_type}.tar.gz"
+
+
+def golden_image_exists(version: str, pkg_family: str) -> bool:
+    return golden_image_path(version, pkg_family).exists()
+
+
+def list_golden_images() -> list[Path]:
+    if not GOLDEN_IMAGE_CACHE_DIR.exists():
+        return []
+    return sorted(GOLDEN_IMAGE_CACHE_DIR.glob("wazuh-offline-*.tar.gz"))
+
+
+def delete_golden_image(version: str, pkg_family: str) -> None:
+    golden_image_path(version, pkg_family).unlink(missing_ok=True)
+
+
+def prepare_golden_image(console: Console, version: str, pkg_family: str) -> bool:
+    """Pre-downloads Wazuh's own official offline-install bundle (every
+    manager/indexer/dashboard/filebeat package for this exact version) once,
+    via a throwaway container, so future installs of this version can skip
+    the network download using wazuh-install.sh's own -of/--offline-installation
+    flag. Any distro works for the throwaway container -- downloading
+    doesn't install or run anything OS-specific, it just needs curl/tar/gpg,
+    present on any base image -- so this always uses a fixed lightweight one
+    regardless of which distro the golden image is actually FOR (the cache
+    key is deb-vs-rpm, not a specific distro, per golden_image_path above)."""
+    archive_type = "deb" if pkg_family == "apt" else "rpm"
+    # wazuh-install.sh -dw refuses to run at all without an explicit -da
+    # (confirmed directly: 'To download the packages it is necessary to set
+    # the architecture') -- deb packages use the Debian arch name, rpm
+    # packages use the RPM one, standard convention for each format.
+    download_arch = "amd64" if archive_type == "deb" else "x86_64"
+    build_name = f"wz-golden-build-{version.replace('.', '-')}-{archive_type}"
+
+    if container_exists(build_name):
+        host_run(["incus", "delete", build_name, "--force"], timeout=30)
+
+    if not launch_container(console, "images:ubuntu/24.04", build_name):
+        return False
+
+    dev_flag = " -d" if "-" in version else ""
+    script = f"""#!/bin/bash
+set -uo pipefail
+
+echo "== installing base tools =="
+{DEPS_INSTALL_BY_FAMILY["apt"]}
+
+echo "== fetching wazuh-installation-assistant v{version} =="
+cd /root || exit 1
+curl -sL "https://github.com/{INSTALLER_REPO}/archive/refs/tags/v{version}.tar.gz" -o assistant.tar.gz || {{ echo WZ_FAILED:fetch; exit 1; }}
+DIR=$(tar tzf assistant.tar.gz | head -1 | cut -d/ -f1)
+tar xzf assistant.tar.gz || {{ echo WZ_FAILED:extract; exit 1; }}
+cd "${{DIR}}" || {{ echo WZ_FAILED:cd; exit 1; }}
+
+echo "== building the installer =="
+bash builder.sh -i || {{ echo WZ_FAILED:build-installer; exit 1; }}
+
+echo "== downloading the offline package bundle ({archive_type}/{download_arch}) =="
+bash wazuh-install.sh -dw {archive_type} -da {download_arch}{dev_flag} || {{ echo WZ_FAILED:download; exit 1; }}
+echo WZ_DONE
+"""
+    ok = push_and_run_script(
+        console, build_name, script,
+        f"Downloading the {archive_type} offline bundle for Wazuh {version} -- check progress the same "
+        f"way as a regular install.",
+    )
+    if not ok:
+        host_run(["incus", "delete", build_name, "--force"], timeout=30)
+        return False
+
+    # push_and_run_script runs detached (nohup) -- wait here for real since
+    # this whole function is meant to be a single blocking "prepare" action,
+    # not something the caller has to separately poll like a live install.
+    deadline = time.monotonic() + 600
+    status = "installing"
+    while time.monotonic() < deadline:
+        status = provisioning_status(build_name)
+        if status != "installing":
+            break
+        time.sleep(5)
+
+    if status != "done":
+        console.print(f"[red]Golden image build failed or timed out ({status}).[/red]")
+        host_run(["incus", "delete", build_name, "--force"], timeout=30)
+        return False
+
+    # The bundle lands at /root/<extracted-dir>/wazuh-offline.tar.gz -- find
+    # it rather than hardcoding the extracted directory name (it's derived
+    # from the tag's tarball contents, not something we control directly).
+    rc, out = host_run(
+        ["incus", "exec", build_name, "--", "bash", "-c", "find /root -maxdepth 2 -name wazuh-offline.tar.gz"],
+        timeout=10,
+    )
+    bundle_path_in_container = out.strip().splitlines()[0] if rc == 0 and out.strip() else None
+    if not bundle_path_in_container:
+        console.print("[red]Couldn't find the downloaded offline bundle inside the build container.[/red]")
+        host_run(["incus", "delete", build_name, "--force"], timeout=30)
+        return False
+
+    GOLDEN_IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    dest = golden_image_path(version, pkg_family)
+    rc, out = host_run(["incus", "file", "pull", f"{build_name}{bundle_path_in_container}", str(dest)], timeout=180)
+    host_run(["incus", "delete", build_name, "--force"], timeout=30)
+    if rc != 0:
+        console.print(f"[red]Failed to pull the offline bundle to the host:[/red]\n{out}")
+        dest.unlink(missing_ok=True)
+        return False
+
+    console.print(f"[green]Golden image ready:[/green] {dest}")
+    return True
+
+
 def push_and_run_script(console: Console, name: str, script_text: str, start_message: str) -> bool:
     """Push a script and background-run it detached inside the container (nohup),
     so it survives independently of this CLI process and any single command's
@@ -433,10 +604,22 @@ def push_and_run_script(console: Console, name: str, script_text: str, start_mes
 
 
 def _push_and_run_script(console: Console, name: str, version: str, admin_password: str, pkg_family: str) -> bool:
-    script = _render_script(version, admin_password, pkg_family)
+    use_offline = golden_image_exists(version, pkg_family)
+    if use_offline:
+        bundle = golden_image_path(version, pkg_family)
+        rc, out = host_run(["incus", "file", "push", str(bundle), f"{name}/root/wazuh-offline.tar.gz"], timeout=180)
+        if rc != 0:
+            console.print(
+                f"[yellow]Couldn't push the cached golden image ({out}) — falling back to a normal "
+                f"download install.[/yellow]"
+            )
+            use_offline = False
+
+    script = _render_script(version, admin_password, pkg_family, use_offline)
+    speed_note = "using the cached golden image, should be noticeably faster" if use_offline else "this takes several minutes"
     return push_and_run_script(
         console, name, script,
-        f"Installing Wazuh {version} (all-in-one) — this takes several minutes. Check progress from "
+        f"Installing Wazuh {version} (all-in-one) — {speed_note}. Check progress from "
         f"'Manage existing environments' → '{name}' → 'Check install status'.",
     )
 

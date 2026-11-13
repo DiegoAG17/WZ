@@ -52,13 +52,17 @@ from wz.provision import (
     container_exists,
     container_state,
     create_snapshot,
+    delete_golden_image,
     delete_snapshot,
     extract_installer_password,
     get_bridge_network,
     get_ip,
+    golden_image_exists,
     launch_shell_in_new_terminal,
+    list_golden_images,
     list_snapshots,
     parse_custom_memory,
+    prepare_golden_image,
     provisioning_status,
     read_provision_log,
     restore_snapshot,
@@ -286,6 +290,135 @@ class VersionsScreen(Screen):
         save_versions(versions)
         self._populate(versions)
         status.update(f"[green]Updated — {len(versions)} versions cached.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# Golden images -- pre-downloaded Wazuh offline-install bundles. Scoped to
+# environments only (agents install a single ~13MB package in under a
+# minute already) and to just the package DOWNLOAD, not a fully-installed
+# clone -- Wazuh's own certs embed the container's hostname/IP as CN/SAN, so
+# cloning a fully-installed instance under a new name would ship wrong
+# certs and a duplicated machine-id. Once prepared, a golden image is used
+# automatically by every future create/retry of that same (version, package
+# family) -- there's no per-create action needed here beyond preparing it
+# once.
+# ---------------------------------------------------------------------------
+
+
+class GoldenImagesScreen(Screen):
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #golden_list {
+        height: 8;
+    }
+    #golden_version_choice, #golden_family_choice {
+        height: auto;
+        max-height: 12;
+    }
+    #golden_spinner {
+        height: 1;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Header(icon="")
+        yield Static(
+            "[bold]Golden images[/bold] — pre-downloaded Wazuh packages for a version/OS family, "
+            "used automatically by future creates of that same combo"
+        )
+        yield OptionList(id="golden_list")
+        yield Static("[bold]Prepare a new one[/bold]")
+        yield Static("Wazuh version")
+        with RadioSet(id="golden_version_choice"):
+            for ver, note in load_versions():
+                yield RadioButton(f"{ver}" + (f"  ({note})" if note else ""), value=True)
+        yield Static("Package family")
+        with RadioSet(id="golden_family_choice"):
+            yield RadioButton("deb — Ubuntu / Debian", value=True)
+            yield RadioButton("rpm — Rocky / AlmaLinux / CentOS Stream / Amazon Linux / openSUSE")
+        yield Button("Prepare", id="golden_prepare", variant="success")
+        yield LoadingIndicator(id="golden_spinner")
+        yield Static(id="golden_status")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#golden_spinner", LoadingIndicator).display = False
+        self.refresh_list()
+
+    def refresh_list(self) -> None:
+        opts = self.query_one("#golden_list", OptionList)
+        opts.clear_options()
+        images = list_golden_images()
+        if not images:
+            opts.add_option(Option("(none cached yet — prepare one below)", disabled=True))
+            return
+        for path in images:
+            label = path.name.removeprefix("wazuh-offline-").removesuffix(".tar.gz")
+            opts.add_option(Option(f"{label}   [dim]({path.stat().st_size / (1024 ** 2):.0f} MB)[/dim]", id=f"golden-{path.name}"))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id is None:
+            return
+        filename = event.option_id.removeprefix("golden-")
+
+        def do_delete(confirmed: bool) -> None:
+            if not confirmed:
+                return
+            # filename is "wazuh-offline-<version>-<deb|rpm>.tar.gz"; recover
+            # version/pkg_family by reversing golden_image_path's own format
+            # rather than re-deriving it some other way.
+            stem = filename.removeprefix("wazuh-offline-").removesuffix(".tar.gz")
+            archive_type = stem.rsplit("-", 1)[-1]
+            version = stem[: -(len(archive_type) + 1)]
+            pkg_family = "apt" if archive_type == "deb" else "dnf"
+            delete_golden_image(version, pkg_family)
+            self.app.log_activity(f"Deleted golden image {filename}")
+            self.refresh_list()
+
+        self.app.push_screen(ConfirmScreen(f"Delete golden image '{filename}'?"), do_delete)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "golden_prepare":
+            self._submit()
+
+    def _submit(self) -> None:
+        status = self.query_one("#golden_status", Static)
+        versions = load_versions()
+        version_set = self.query_one("#golden_version_choice", RadioSet)
+        if version_set.pressed_index is None:
+            status.update("[red]Pick a Wazuh version.[/red]")
+            return
+        version = versions[version_set.pressed_index][0]
+
+        family_set = self.query_one("#golden_family_choice", RadioSet)
+        if family_set.pressed_index is None:
+            status.update("[red]Pick a package family.[/red]")
+            return
+        pkg_family = "apt" if family_set.pressed_index == 0 else "dnf"
+        archive_type = "deb" if pkg_family == "apt" else "rpm"
+
+        if golden_image_exists(version, pkg_family):
+            status.update(f"[yellow]A golden image for {version} ({archive_type}) already exists.[/yellow]")
+            return
+
+        spinner = self.query_one("#golden_spinner", LoadingIndicator)
+        prepare_btn = self.query_one("#golden_prepare", Button)
+        self.app.log_activity(f"Preparing golden image for Wazuh {version} ({archive_type})")
+
+        def apply_result(ok: bool) -> None:
+            if ok:
+                self.app.log_activity(f"Golden image ready for Wazuh {version} ({archive_type})")
+                self.refresh_list()
+
+        run_in_background(
+            self, status, spinner,
+            lambda: prepare_golden_image(_DummyConsole(status), version, pkg_family),
+            apply_result,
+            f"Downloading the {archive_type} offline bundle for Wazuh {version} — this can take a few minutes "
+            f"depending on connection speed, but only needs to happen once.",
+            disable=(prepare_btn,),
+        )
 
 
 # ---------------------------------------------------------------------------

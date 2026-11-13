@@ -34,6 +34,7 @@ from wz.screens import (
     ConnectScreen,
     EnvironmentDetailScreen,
     EnvironmentsMenuScreen,
+    GoldenImagesScreen,
     HealthcheckScreen,
     SnapshotManageScreen,
     SnapshotsScreen,
@@ -80,6 +81,7 @@ MENU_ITEMS = [
     ("Agents", "agents"),
     ("Connect (shell / ssh)", "connect"),
     ("Snapshots", "snapshots"),
+    ("Golden images", "golden_images"),
     ("Check for new Wazuh versions", "check_versions"),
     ("Healthcheck", "healthcheck"),
     ("Quit", "quit"),
@@ -788,6 +790,8 @@ class DashboardScreen(Screen):
             self.app.push_screen(ConnectScreen())
         elif action == "snapshots":
             self.app.push_screen(SnapshotsScreen())
+        elif action == "golden_images":
+            self.app.push_screen(GoldenImagesScreen())
         elif action == "healthcheck":
             self.app.push_screen(HealthcheckScreen())
         elif action == "check_versions":
