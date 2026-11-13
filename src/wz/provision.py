@@ -207,14 +207,26 @@ def _wait_for_network(console: Console, name: str, timeout: int = 60) -> bool:
 
 
 def extract_installer_password(name: str) -> str | None:
-    """Wazuh's own installer prints its auto-generated admin password once, in its
-    final summary block ('User: admin\\n    Password: <value>'). Only present when
-    we didn't override it ourselves — used to surface it back to the user."""
+    """Wazuh's auto-generated admin password, surfaced back to the user when
+    we didn't override it ourselves. Wazuh 4.x's installer prints it directly
+    in its final summary block ('Password: <value>'); Wazuh 5.x no longer
+    does ('Password: to read it from /etc/wazuh-indexer/export/credentials.env,
+    run: ...') and only writes it to that credentials file instead — so that's
+    tried first, with the old log-parsing as a fallback for 4.x installs."""
+    rc, out = host_run([
+        "incus", "exec", name, "--", "bash", "-c",
+        "grep '^WAZUH_INDEXER_ADMIN_PASSWORD=' /etc/wazuh-indexer/export/credentials.env 2>/dev/null",
+    ])
+    if rc == 0 and "=" in out:
+        return out.strip().split("=", 1)[1]
+
     rc, out = host_run(["incus", "exec", name, "--", "cat", "/root/provision.log"])
     if rc != 0:
         return None
     m = re.search(r"Password:\s*(\S+)", out)
-    return m.group(1) if m else None
+    if m and m.group(1) != "to":
+        return m.group(1)
+    return None
 
 
 def get_ip(name: str) -> str | None:
@@ -236,14 +248,29 @@ def get_ip(name: str) -> str | None:
     return None
 
 
-def launch_container(console: Console, image: str, name: str, static_ip: str | None = None) -> bool:
-    """Generic launch + network-up wait, reused by both environments and agents."""
+def launch_container(
+    console: Console, image: str, name: str, static_ip: str | None = None, privileged: bool = False
+) -> bool:
+    """Generic launch + network-up wait, reused by both environments and agents.
+
+    privileged=True is needed for the Wazuh server (indexer): its systemd unit
+    sets PrivateTmp/ReadOnlyPaths/etc, which makes systemd build a private
+    mount namespace at startup -- an unprivileged Incus container can't do
+    that even with security.nesting enabled (confirmed directly: nesting
+    alone still hit 'Failed to set up mount namespacing', only
+    security.privileged=true actually starts it). Agents don't run an
+    indexer, so they stay unprivileged -- better isolation, no need for it.
+    """
     launch_cmd = ["incus", "launch", image, name]
     if static_ip:
         launch_cmd += ["--device", f"eth0,ipv4.address={static_ip}"]
-        console.print(f"\n[bold]Launching container '{name}' ({image}) with static IP {static_ip}...[/bold]")
-    else:
-        console.print(f"\n[bold]Launching container '{name}' ({image})...[/bold]")
+    if privileged:
+        launch_cmd += ["--config", "security.privileged=true"]
+    console.print(
+        f"\n[bold]Launching container '{name}' ({image}"
+        f"{f', static IP {static_ip}' if static_ip else ''}"
+        f"{', privileged' if privileged else ''})...[/bold]"
+    )
     rc, out = host_run(launch_cmd, timeout=120)
     if rc != 0:
         console.print(f"[red]Failed to launch container:[/red]\n{out}")
@@ -303,7 +330,7 @@ def start_provisioning(console: Console, spec: dict) -> bool:
     image = spec.get("image", "images:ubuntu/22.04")
     pkg_family = spec.get("pkg_family", "apt")
 
-    if not launch_container(console, image, name, static_ip):
+    if not launch_container(console, image, name, static_ip, privileged=True):
         return False
 
     return _push_and_run_script(console, name, version, admin_password, pkg_family)
