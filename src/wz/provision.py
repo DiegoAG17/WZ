@@ -14,15 +14,54 @@ from rich.console import Console
 INSTALLER_REPO = "wazuh/wazuh-installation-assistant"
 BRIDGE_NAME = "incusbr0"
 
+# (label, incus image alias, package family). Shared by both environments
+# (the all-in-one server) and agents — only Wazuh-supported distros that
+# also have a real image on Incus's default `images:` remote (verified
+# directly: Amazon Linux 2 and SLES are Wazuh-supported but have no free
+# Incus image, so they're excluded; openSUSE Leap 15.x was replaced by 16.x
+# on the image server).
+OS_DISTROS: list[tuple[str, str, str]] = [
+    ("Ubuntu 22.04", "images:ubuntu/22.04", "apt"),
+    ("Ubuntu 24.04", "images:ubuntu/24.04", "apt"),
+    ("Debian 12", "images:debian/12", "apt"),
+    ("Rocky Linux 9", "images:rockylinux/9", "dnf"),
+    ("Rocky Linux 8", "images:rockylinux/8", "dnf"),
+    ("AlmaLinux 9", "images:almalinux/9", "dnf"),
+    ("AlmaLinux 8", "images:almalinux/8", "dnf"),
+    ("CentOS Stream 9", "images:centos/9-Stream", "dnf"),
+    ("Amazon Linux 2023", "images:amazonlinux/2023", "dnf"),
+    ("openSUSE 16.0", "images:opensuse/16.0", "zypper"),
+]
+
+# Just enough to fetch/extract the installer tarball itself — the installer's
+# own -id/--install-dependencies flag (below) handles everything else it
+# needs (gawk, gnupg, etc.) per-distro, so we don't have to hardcode those
+# package names ourselves for every package manager.
+DEPS_INSTALL_BY_FAMILY = {
+    "apt": (
+        "apt-get update -q || { echo WZ_FAILED:apt-update; exit 1; }\n"
+        "DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl tar ca-certificates "
+        "|| { echo WZ_FAILED:apt-install; exit 1; }"
+    ),
+    "dnf": (
+        "dnf install -y -q curl tar ca-certificates || { echo WZ_FAILED:dnf-install; exit 1; }"
+    ),
+    "zypper": (
+        "zypper --non-interactive install curl tar ca-certificates "
+        "|| { echo WZ_FAILED:zypper-install; exit 1; }"
+    ),
+}
+
 # Builds and runs the official Wazuh all-in-one installer, pinned to an exact
 # patch version by fetching the matching git tag (each tag hardcodes that
-# version's package pins in its own builder.sh/install_functions).
+# version's package pins in its own builder.sh/install_functions). -id tells
+# the installer to auto-install whatever extra packages it needs (gawk,
+# gnupg, ...) for the OS it's actually running on, rather than us guessing.
 PROVISION_SCRIPT_TEMPLATE = """#!/bin/bash
 set -uo pipefail
 
-echo "== updating apt and installing base tools =="
-apt-get update -q || { echo WZ_FAILED:apt-update; exit 1; }
-DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl tar ca-certificates || { echo WZ_FAILED:apt-install; exit 1; }
+echo "== installing base tools =="
+__DEPS_INSTALL__
 
 echo "== fetching wazuh-installation-assistant __TAG__ =="
 cd /root || exit 1
@@ -36,7 +75,7 @@ bash builder.sh -i || { echo WZ_FAILED:build-installer; exit 1; }
 bash builder.sh -p || { echo WZ_FAILED:build-passwords-tool; exit 1; }
 
 echo "== running the all-in-one install (indexer + manager + dashboard) =="
-bash wazuh-install.sh -a || { echo WZ_FAILED:install; exit 1; }
+bash wazuh-install.sh -a -id || { echo WZ_FAILED:install; exit 1; }
 __PASSWORD_BLOCK__
 echo WZ_DONE
 """
@@ -50,8 +89,9 @@ systemctl restart wazuh-manager filebeat wazuh-dashboard || { echo WZ_FAILED:res
 """
 
 
-def _render_script(version: str, admin_password: str | None) -> str:
+def _render_script(version: str, admin_password: str | None, pkg_family: str) -> str:
     script = PROVISION_SCRIPT_TEMPLATE
+    script = script.replace("__DEPS_INSTALL__", DEPS_INSTALL_BY_FAMILY[pkg_family])
     script = script.replace("__REPO__", INSTALLER_REPO)
     script = script.replace("__TAG__", f"v{version}")
     if admin_password:
@@ -236,8 +276,8 @@ def push_and_run_script(console: Console, name: str, script_text: str, start_mes
     return True
 
 
-def _push_and_run_script(console: Console, name: str, version: str, admin_password: str) -> bool:
-    script = _render_script(version, admin_password)
+def _push_and_run_script(console: Console, name: str, version: str, admin_password: str, pkg_family: str) -> bool:
+    script = _render_script(version, admin_password, pkg_family)
     return push_and_run_script(
         console, name, script,
         f"Installing Wazuh {version} (all-in-one) — this takes several minutes. Check progress from "
@@ -252,11 +292,14 @@ def start_provisioning(console: Console, spec: dict) -> bool:
     version = spec["version"]
     admin_password = spec["credentials"]["admin_password"]
     static_ip = (spec.get("network") or {}).get("ip")
+    # .get() defaults keep specs created before OS selection existed working.
+    image = spec.get("image", "images:ubuntu/22.04")
+    pkg_family = spec.get("pkg_family", "apt")
 
-    if not launch_container(console, "images:ubuntu/22.04", name, static_ip):
+    if not launch_container(console, image, name, static_ip):
         return False
 
-    return _push_and_run_script(console, name, version, admin_password)
+    return _push_and_run_script(console, name, version, admin_password, pkg_family)
 
 
 def retry_provisioning(console: Console, spec: dict) -> bool:
@@ -266,8 +309,9 @@ def retry_provisioning(console: Console, spec: dict) -> bool:
     name = spec["name"]
     version = spec["version"]
     admin_password = spec["credentials"]["admin_password"]
+    pkg_family = spec.get("pkg_family", "apt")
     console.print(f"\n[bold]Retrying install on '{name}'...[/bold]")
-    return _push_and_run_script(console, name, version, admin_password)
+    return _push_and_run_script(console, name, version, admin_password, pkg_family)
 
 
 def provisioning_status(name: str) -> str:

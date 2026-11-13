@@ -17,6 +17,7 @@ from textual.widgets import (
     Footer,
     Header,
     Input,
+    LoadingIndicator,
     OptionList,
     RadioButton,
     RadioSet,
@@ -38,6 +39,7 @@ from wz.environments import (
     WAZUH_PASSWORD_SYMBOLS,
     is_valid_wazuh_password,
     list_existing_specs,
+    usable_ip_range_hint,
 )
 from wz.healthcheck import ALL_CHECKS
 from wz.provision import (
@@ -68,6 +70,31 @@ def generate_valid_password(length: int = 20) -> str:
     required += [rng.choice(pool) for _ in range(length - len(required))]
     rng.shuffle(required)
     return "".join(required)
+
+
+def run_in_background(screen, status, spinner, blocking_fn, apply_result, working_text="Working...", disable=()):
+    """Runs blocking_fn() (an incus/subprocess call) off the main thread so it
+    can't freeze the TUI — container start/stop/launch routinely take several
+    seconds, and the whole app is unresponsive for that long if run inline.
+    apply_result(result) and re-enabling `disable` widgets happen back on the
+    main thread once the worker finishes."""
+    status.update(f"[dim]{working_text}[/dim]")
+    spinner.display = True
+    for widget in disable:
+        widget.disabled = True
+
+    def worker() -> None:
+        result = blocking_fn()
+
+        def finish() -> None:
+            spinner.display = False
+            for widget in disable:
+                widget.disabled = False
+            apply_result(result)
+
+        screen.app.call_from_thread(finish)
+
+    screen.run_worker(worker, thread=True)
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +244,7 @@ class CreateEnvironmentScreen(Screen):
         height: auto;
         max-height: 10;
     }
-    #template_choice, #version_choice {
+    #template_choice, #version_choice, #os_choice {
         height: 8;
     }
     #creds_choice, #network_choice {
@@ -234,7 +261,7 @@ class CreateEnvironmentScreen(Screen):
                 with RadioSet(id="template_choice"):
                     yield RadioButton("No, start fresh", value=True)
                     for path in specs:
-                        yield RadioButton(f"{path.stem} (reuse its version + credentials)")
+                        yield RadioButton(f"{path.stem} (reuse its version, OS + credentials)")
 
             yield Static("[bold]Environment name[/bold]")
             yield Input(placeholder="e.g. ticket-1234", id="name_input")
@@ -245,6 +272,15 @@ class CreateEnvironmentScreen(Screen):
                     yield RadioButton(f"{ver}" + (f"  ({note})" if note else ""), value=True)
                 yield RadioButton(OTHER_VERSION_LABEL)
             yield Input(placeholder="custom version string", id="version_custom", classes="hidden")
+
+            yield Static(
+                "[bold]Operating system[/bold]  [dim](the installer may warn about "
+                "unsupported OS/version combos — it still proceeds)[/dim]",
+                id="os_label",
+            )
+            with RadioSet(id="os_choice"):
+                for label, _image, _family in AGENT_DISTROS:
+                    yield RadioButton(label, value=True)
 
             yield Static("[bold]Admin credentials[/bold]", id="creds_label")
             with RadioSet(id="creds_choice"):
@@ -257,6 +293,10 @@ class CreateEnvironmentScreen(Screen):
             with RadioSet(id="network_choice"):
                 yield RadioButton("Automatic (DHCP)", value=True)
                 yield RadioButton("Static IP")
+            yield Static(
+                f"[dim]Static IP{usable_ip_range_hint(get_bridge_network())}.[/dim]",
+                id="network_hint",
+            )
             yield Input(placeholder="e.g. 10.154.221.50", id="network_custom", classes="hidden")
 
             yield Static(id="create_status")
@@ -279,7 +319,7 @@ class CreateEnvironmentScreen(Screen):
             self.query_one("#network_custom", Input).display = event.index == 1
 
     def _set_template_mode(self, using_template: bool) -> None:
-        for widget_id in ("version_label", "version_choice", "creds_label", "creds_choice"):
+        for widget_id in ("version_label", "version_choice", "os_label", "os_choice", "creds_label", "creds_choice"):
             self.query_one(f"#{widget_id}").display = not using_template
         self.query_one("#version_custom", Input).display = False
         self.query_one("#creds_custom", Input).display = False
@@ -305,6 +345,9 @@ class CreateEnvironmentScreen(Screen):
             version = template["version"]
             admin_username = template["credentials"]["admin_username"]
             admin_password = template["credentials"]["admin_password"]
+            distro_label = template.get("distro_label", AGENT_DISTROS[0][0])
+            image = template.get("image", AGENT_DISTROS[0][1])
+            pkg_family = template.get("pkg_family", AGENT_DISTROS[0][2])
         else:
             version_set = self.query_one("#version_choice", RadioSet)
             versions = load_versions()
@@ -318,6 +361,12 @@ class CreateEnvironmentScreen(Screen):
                     return
             else:
                 version = versions[version_set.pressed_index][0]
+
+            os_set = self.query_one("#os_choice", RadioSet)
+            if os_set.pressed_index is None:
+                status.update("[red]Pick an operating system.[/red]")
+                return
+            distro_label, image, pkg_family = AGENT_DISTROS[os_set.pressed_index]
 
             creds_set = self.query_one("#creds_choice", RadioSet)
             admin_username = "admin"
@@ -358,6 +407,9 @@ class CreateEnvironmentScreen(Screen):
         spec = {
             "name": name,
             "version": version,
+            "distro_label": distro_label,
+            "image": image,
+            "pkg_family": pkg_family,
             "credentials": {"admin_username": admin_username, "admin_password": admin_password},
             "network": network,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -449,6 +501,9 @@ class EnvironmentDetailScreen(Screen):
     #detail_actions {
         height: 8;
     }
+    #detail_spinner {
+        height: 1;
+    }
     """
 
     def __init__(self, path: Path) -> None:
@@ -461,10 +516,12 @@ class EnvironmentDetailScreen(Screen):
         yield Header()
         yield Static(id="detail_title")
         yield OptionList(id="detail_actions")
+        yield LoadingIndicator(id="detail_spinner")
         yield Static(id="detail_status")
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one("#detail_spinner", LoadingIndicator).display = False
         self.refresh_actions()
 
     def _resolve_password(self) -> str | None:
@@ -510,6 +567,8 @@ class EnvironmentDetailScreen(Screen):
 
     def run_action_for(self, action: str) -> None:
         status = self.query_one("#detail_status", Static)
+        spinner = self.query_one("#detail_spinner", LoadingIndicator)
+        opts = self.query_one("#detail_actions", OptionList)
 
         if action == "status":
             result = provisioning_status(self.env_name)
@@ -552,30 +611,56 @@ class EnvironmentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "retry":
-            status.update("[dim]Retrying install...[/dim]")
             self.app.log_activity(f"Retrying install on '{self.env_name}'")
-            retry_provisioning(_DummyConsole(status), self.spec)
+
+            def apply_retry(_result) -> None:
+                self.refresh_actions()
+
+            run_in_background(
+                self, status, spinner,
+                lambda: retry_provisioning(_DummyConsole(status), self.spec),
+                apply_retry, "Retrying install...", disable=(opts,),
+            )
 
         elif action == "provision":
-            status.update("[dim]Launching...[/dim]")
             self.app.log_activity(f"Provisioning '{self.env_name}'")
-            start_provisioning(_DummyConsole(status), self.spec)
-            self.refresh_actions()
+
+            def apply_provision(_result) -> None:
+                self.refresh_actions()
+
+            run_in_background(
+                self, status, spinner,
+                lambda: start_provisioning(_DummyConsole(status), self.spec),
+                apply_provision, "Launching...", disable=(opts,),
+            )
 
         elif action == "start":
-            ok, out = start_container(self.env_name)
-            status.update("[green]Started.[/green]" if ok else f"[red]Failed:[/red] {out}")
-            self.app.log_activity(f"Started '{self.env_name}'" if ok else f"Failed to start '{self.env_name}'")
-            self.refresh_actions()
+            def apply_start(result) -> None:
+                ok, out = result
+                status.update("[green]Started.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                self.app.log_activity(f"Started '{self.env_name}'" if ok else f"Failed to start '{self.env_name}'")
+                self.refresh_actions()
+
+            run_in_background(
+                self, status, spinner, lambda: start_container(self.env_name),
+                apply_start, "Starting...", disable=(opts,),
+            )
 
         elif action == "stop":
             def do_stop(confirmed: bool) -> None:
                 if not confirmed:
                     return
-                ok, out = stop_container(self.env_name)
-                status.update("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red] {out}")
-                self.app.log_activity(f"Stopped '{self.env_name}'" if ok else f"Failed to stop '{self.env_name}'")
-                self.refresh_actions()
+
+                def apply_stop(result) -> None:
+                    ok, out = result
+                    status.update("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                    self.app.log_activity(f"Stopped '{self.env_name}'" if ok else f"Failed to stop '{self.env_name}'")
+                    self.refresh_actions()
+
+                run_in_background(
+                    self, status, spinner, lambda: stop_container(self.env_name),
+                    apply_stop, "Stopping...", disable=(opts,),
+                )
 
             if provisioning_status(self.env_name) == "installing":
                 self.app.push_screen(
@@ -597,13 +682,20 @@ class EnvironmentDetailScreen(Screen):
             def do_destroy(confirmed: bool) -> None:
                 if not confirmed:
                     return
-                p = subprocess.run(["incus", "delete", self.env_name, "--force"], capture_output=True, text=True)
-                if p.returncode == 0:
-                    status.update(f"[green]Destroyed '{self.env_name}'.[/green]")
-                    self.app.log_activity(f"Destroyed '{self.env_name}'")
-                    self.refresh_actions()
-                else:
-                    status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
+
+                def apply_destroy(p) -> None:
+                    if p.returncode == 0:
+                        status.update(f"[green]Destroyed '{self.env_name}'.[/green]")
+                        self.app.log_activity(f"Destroyed '{self.env_name}'")
+                        self.refresh_actions()
+                    else:
+                        status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
+
+                run_in_background(
+                    self, status, spinner,
+                    lambda: subprocess.run(["incus", "delete", self.env_name, "--force"], capture_output=True, text=True),
+                    apply_destroy, "Destroying...", disable=(opts,),
+                )
 
             self.app.push_screen(
                 ConfirmScreen(f"Destroy '{self.env_name}'? This deletes the container and all its data."), do_destroy
@@ -637,6 +729,9 @@ class AddAgentScreen(Screen):
     RadioSet {
         height: auto;
         max-height: 12;
+    }
+    #agent_submit_spinner {
+        height: 1;
     }
     """
 
@@ -677,7 +772,12 @@ class AddAgentScreen(Screen):
 
             yield Static(id="agent_status")
             yield Button("Create && Deploy", id="agent_submit", variant="success")
+            yield LoadingIndicator(id="agent_submit_spinner")
         yield Footer()
+
+    def on_mount(self) -> None:
+        if self._environments:
+            self.query_one("#agent_submit_spinner", LoadingIndicator).display = False
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         if event.radio_set.id == "version_mode":
@@ -732,11 +832,19 @@ class AddAgentScreen(Screen):
         spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version)
         spec = yaml.safe_load(spec_path.read_text())
         self.app.log_activity(f"Created agent '{name}' ({distro_label}) for '{environment_name}'")
-        status.update(f"[dim]Spec saved: {spec_path}. Launching...[/dim]")
-        self.app.refresh()
-        ok = start_agent_provisioning(_DummyConsole(status), spec)
-        if ok:
-            self.app.log_activity(f"Provisioning agent '{name}'")
+
+        spinner = self.query_one("#agent_submit_spinner", LoadingIndicator)
+        submit_btn = self.query_one("#agent_submit", Button)
+
+        def apply_submit(ok) -> None:
+            if ok:
+                self.app.log_activity(f"Provisioning agent '{name}'")
+
+        run_in_background(
+            self, status, spinner,
+            lambda: start_agent_provisioning(_DummyConsole(status), spec),
+            apply_submit, f"Spec saved: {spec_path}. Launching...", disable=(submit_btn,),
+        )
 
 
 class AgentDetailScreen(Screen):
@@ -745,6 +853,9 @@ class AgentDetailScreen(Screen):
     CSS = """
     #agent_actions {
         height: 8;
+    }
+    #agent_detail_spinner {
+        height: 1;
     }
     """
 
@@ -758,10 +869,12 @@ class AgentDetailScreen(Screen):
         yield Header()
         yield Static(id="agent_title")
         yield OptionList(id="agent_actions")
+        yield LoadingIndicator(id="agent_detail_spinner")
         yield Static(id="agent_detail_status")
         yield Footer()
 
     def on_mount(self) -> None:
+        self.query_one("#agent_detail_spinner", LoadingIndicator).display = False
         self.refresh_actions()
 
     def refresh_actions(self) -> None:
@@ -801,6 +914,8 @@ class AgentDetailScreen(Screen):
 
     def run_action_for(self, action: str) -> None:
         status = self.query_one("#agent_detail_status", Static)
+        spinner = self.query_one("#agent_detail_spinner", LoadingIndicator)
+        opts = self.query_one("#agent_actions", OptionList)
 
         if action == "status":
             result = agent_provisioning_status(self.agent_name)
@@ -828,28 +943,45 @@ class AgentDetailScreen(Screen):
             self.refresh_actions()
 
         elif action == "retry" or action == "provision":
-            status.update("[dim]Retrying...[/dim]")
             self.app.log_activity(f"Retrying agent install on '{self.agent_name}'")
-            if action == "provision":
-                start_agent_provisioning(_DummyConsole(status), self.spec)
-            else:
-                retry_agent_provisioning(_DummyConsole(status), self.spec)
-            self.refresh_actions()
+
+            def apply_retry(_result) -> None:
+                self.refresh_actions()
+
+            blocking_fn = (
+                (lambda: start_agent_provisioning(_DummyConsole(status), self.spec))
+                if action == "provision"
+                else (lambda: retry_agent_provisioning(_DummyConsole(status), self.spec))
+            )
+            run_in_background(self, status, spinner, blocking_fn, apply_retry, "Retrying...", disable=(opts,))
 
         elif action == "start":
-            ok, out = start_container(self.agent_name)
-            status.update("[green]Started.[/green]" if ok else f"[red]Failed:[/red] {out}")
-            self.app.log_activity(f"Started agent '{self.agent_name}'" if ok else f"Failed to start agent '{self.agent_name}'")
-            self.refresh_actions()
+            def apply_start(result) -> None:
+                ok, out = result
+                status.update("[green]Started.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                self.app.log_activity(f"Started agent '{self.agent_name}'" if ok else f"Failed to start agent '{self.agent_name}'")
+                self.refresh_actions()
+
+            run_in_background(
+                self, status, spinner, lambda: start_container(self.agent_name),
+                apply_start, "Starting...", disable=(opts,),
+            )
 
         elif action == "stop":
             def do_stop(confirmed: bool) -> None:
                 if not confirmed:
                     return
-                ok, out = stop_container(self.agent_name)
-                status.update("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red] {out}")
-                self.app.log_activity(f"Stopped agent '{self.agent_name}'" if ok else f"Failed to stop agent '{self.agent_name}'")
-                self.refresh_actions()
+
+                def apply_stop(result) -> None:
+                    ok, out = result
+                    status.update("[green]Stopped.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                    self.app.log_activity(f"Stopped agent '{self.agent_name}'" if ok else f"Failed to stop agent '{self.agent_name}'")
+                    self.refresh_actions()
+
+                run_in_background(
+                    self, status, spinner, lambda: stop_container(self.agent_name),
+                    apply_stop, "Stopping...", disable=(opts,),
+                )
 
             if agent_provisioning_status(self.agent_name) == "installing":
                 self.app.push_screen(
@@ -871,13 +1003,20 @@ class AgentDetailScreen(Screen):
             def do_destroy(confirmed: bool) -> None:
                 if not confirmed:
                     return
-                p = subprocess.run(["incus", "delete", self.agent_name, "--force"], capture_output=True, text=True)
-                if p.returncode == 0:
-                    status.update(f"[green]Destroyed '{self.agent_name}'.[/green]")
-                    self.app.log_activity(f"Destroyed agent '{self.agent_name}'")
-                    self.refresh_actions()
-                else:
-                    status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
+
+                def apply_destroy(p) -> None:
+                    if p.returncode == 0:
+                        status.update(f"[green]Destroyed '{self.agent_name}'.[/green]")
+                        self.app.log_activity(f"Destroyed agent '{self.agent_name}'")
+                        self.refresh_actions()
+                    else:
+                        status.update(f"[red]Failed:[/red] {p.stdout + p.stderr}")
+
+                run_in_background(
+                    self, status, spinner,
+                    lambda: subprocess.run(["incus", "delete", self.agent_name, "--force"], capture_output=True, text=True),
+                    apply_destroy, "Destroying...", disable=(opts,),
+                )
 
             self.app.push_screen(
                 ConfirmScreen(f"Destroy '{self.agent_name}'? This deletes the container and all its data."), do_destroy
@@ -886,7 +1025,9 @@ class AgentDetailScreen(Screen):
 
 class _DummyConsole:
     """Adapts Rich-console-style .print() calls from provision.py onto a
-    Textual Static widget, so that logic can stay console-agnostic."""
+    Textual Static widget, so that logic can stay console-agnostic. Always
+    called from inside a run_in_background() worker thread, so updates must
+    be marshalled back onto the main thread via call_from_thread."""
 
     def __init__(self, widget: Static) -> None:
         self._widget = widget
@@ -894,4 +1035,4 @@ class _DummyConsole:
     def print(self, *args, **kwargs) -> None:
         text = " ".join(str(a) for a in args)
         if text.strip():
-            self._widget.update(text)
+            self._widget.app.call_from_thread(self._widget.update, text)

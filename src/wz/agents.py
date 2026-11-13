@@ -7,27 +7,13 @@ from pathlib import Path
 import yaml
 from rich.console import Console
 
-from wz.provision import get_ip, host_run, launch_container, push_and_run_script
+from wz.provision import OS_DISTROS, get_ip, host_run, launch_container, push_and_run_script
 
 AGENT_DIR = Path.home() / "Escritorio" / "wz" / "agents"
 
-# (label, incus image alias, package family). Only distros Wazuh officially
-# supports its agent package on AND that have a real image on Incus's default
-# `images:` remote (verified directly, not guessed — Amazon Linux 2 and SLES
-# are Wazuh-supported but have no free Incus image, so they're excluded;
-# openSUSE Leap 15.x was replaced by 16.x on the image server).
-AGENT_DISTROS: list[tuple[str, str, str]] = [
-    ("Ubuntu 22.04", "images:ubuntu/22.04", "apt"),
-    ("Ubuntu 24.04", "images:ubuntu/24.04", "apt"),
-    ("Debian 12", "images:debian/12", "apt"),
-    ("Rocky Linux 9", "images:rockylinux/9", "dnf"),
-    ("Rocky Linux 8", "images:rockylinux/8", "dnf"),
-    ("AlmaLinux 9", "images:almalinux/9", "dnf"),
-    ("AlmaLinux 8", "images:almalinux/8", "dnf"),
-    ("CentOS Stream 9", "images:centos/9-Stream", "dnf"),
-    ("Amazon Linux 2023", "images:amazonlinux/2023", "dnf"),
-    ("openSUSE 16.0", "images:opensuse/16.0", "zypper"),
-]
+# Same distro list environments use — kept as one shared source of truth in
+# provision.py (OS_DISTROS) so agents and environments never drift apart.
+AGENT_DISTROS = OS_DISTROS
 
 APT_SCRIPT = """#!/bin/bash
 set -uo pipefail
@@ -152,10 +138,15 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
     if not launch_container(console, image, name):
         return False
 
-    script = render_agent_script(pkg_family, version, manager_ip)
+    # Enroll against the environment's Incus DNS name, not its raw IP — Incus's
+    # own bridge dnsmasq always answers with that container's *current* address,
+    # so if 'environment' is ever switched to DHCP (or just gets a new lease),
+    # the agent keeps reconnecting instead of going stale against a dead IP.
+    manager_address = f"{environment}.incus"
+    script = render_agent_script(pkg_family, version, manager_address)
     return push_and_run_script(
         console, name, script,
-        f"Installing wazuh-agent {version}, enrolling against '{environment}' ({manager_ip}). "
+        f"Installing wazuh-agent {version}, enrolling against '{environment}' ({manager_address}). "
         f"Check progress from 'Manage existing environments' → '{name}' → 'Check install status'.",
     )
 
@@ -169,7 +160,8 @@ def retry_agent_provisioning(console: Console, spec: dict) -> bool:
     if not manager_ip:
         console.print(f"[red]'{environment}' isn't running right now — can't resolve its IP.[/red]")
         return False
-    script = render_agent_script(spec["pkg_family"], spec["version"], manager_ip)
+    manager_address = f"{environment}.incus"
+    script = render_agent_script(spec["pkg_family"], spec["version"], manager_address)
     console.print(f"\n[bold]Retrying install on '{name}'...[/bold]")
     return push_and_run_script(
         console, name, script, f"Re-installing wazuh-agent {spec['version']} on '{name}'.",

@@ -12,7 +12,7 @@ import yaml
 from rich.console import Console
 from rich.prompt import IntPrompt, Prompt
 
-from wz.provision import get_bridge_network
+from wz.provision import OS_DISTROS, get_bridge_network
 from wz.versions import OTHER_VERSION_LABEL, load_versions, update_versions
 
 ENV_DIR = Path.home() / "Escritorio" / "wz" / "environments"
@@ -139,19 +139,48 @@ def _pick_credentials(console: Console) -> Credentials:
     return Credentials(admin_username="admin", admin_password=password, mode="custom")
 
 
+def _pick_os(console: Console) -> tuple[str, str, str]:
+    """Returns (distro_label, image, pkg_family)."""
+    console.print("\n[bold]Operating system for this environment?[/bold]")
+    for i, (label, _image, _family) in enumerate(OS_DISTROS, start=1):
+        console.print(f"  [bold cyan]{i}[/bold cyan]) {label}")
+    console.print(
+        "     [dim]The Wazuh installer may warn about unsupported OS/version combos on some "
+        "distros — it still proceeds, auto-installing whatever extra packages it needs.[/dim]"
+    )
+    choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, len(OS_DISTROS) + 1)], show_choices=False)
+    return OS_DISTROS[choice - 1]
+
+
+def usable_ip_range_hint(iface: ipaddress.IPv4Interface | None) -> str:
+    """Human-readable usable-address range for a bridge subnet, e.g.
+    ' — usable range 10.154.221.2-10.154.221.254 within 10.154.221.0/24
+    (private to this host, gateway .1 reserved)'. Used both to show the user
+    what they can actually pick, and to note the range is private."""
+    if iface is None:
+        return ""
+    hosts = [h for h in iface.network.hosts() if h != iface.ip]
+    if not hosts:
+        return f" (private subnet {iface.network}, no usable addresses found)"
+    return (
+        f" — usable range {hosts[0]}-{hosts[-1]} within {iface.network} "
+        f"(private to this host only, gateway {iface.ip} reserved)"
+    )
+
+
 def _pick_network(console: Console) -> dict:
     iface = get_bridge_network()
     subnet = iface.network if iface else None
     gateway = iface.ip if iface else None
+    hint = usable_ip_range_hint(iface)
 
     console.print("\n[bold]Networking?[/bold]")
     console.print("  [bold cyan]1[/bold cyan]) Automatic (DHCP) — IP may change if the container restarts")
-    console.print("  [bold cyan]2[/bold cyan]) Static IP — reserve a fixed address")
+    console.print(f"  [bold cyan]2[/bold cyan]) Static IP — reserve a fixed address{hint}")
     choice = IntPrompt.ask("Select", choices=["1", "2"], show_choices=False)
     if choice == 1:
         return {"mode": "dhcp"}
 
-    hint = f" (within {subnet}, not {gateway})" if subnet else ""
     while True:
         raw = Prompt.ask(f"IP address{hint}")
         try:
@@ -179,11 +208,18 @@ def create_environment_wizard(console: Console) -> Path:
             admin_password=template["credentials"]["admin_password"],
             mode="reused",
         )
+        distro_label, image, pkg_family = (
+            template.get("distro_label", OS_DISTROS[0][0]),
+            template.get("image", OS_DISTROS[0][1]),
+            template.get("pkg_family", OS_DISTROS[0][2]),
+        )
         console.print(
-            f"[dim]Reusing version {version} and credentials from '{template['name']}'.[/dim]"
+            f"[dim]Reusing version {version}, OS ({distro_label}), and credentials from "
+            f"'{template['name']}'.[/dim]"
         )
     else:
         version = _pick_version(console)
+        distro_label, image, pkg_family = _pick_os(console)
         creds = _pick_credentials(console)
 
     # Always asked fresh, even when reusing a template's version/credentials —
@@ -197,6 +233,9 @@ def create_environment_wizard(console: Console) -> Path:
     spec = {
         "name": name,
         "version": version,
+        "distro_label": distro_label,
+        "image": image,
+        "pkg_family": pkg_family,
         "credentials": {
             "admin_username": creds.admin_username,
             "admin_password": creds.admin_password,
