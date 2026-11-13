@@ -363,8 +363,12 @@ class ResourcePanel(VerticalScroll):
 
     def compose(self) -> ComposeResult:
         yield Static(id="host_text")
-        yield Sparkline([], id="ram_spark", summary_function=max)
-        yield Sparkline([], id="cpu_spark", summary_function=max)
+        with Horizontal(classes="spark_row"):
+            yield Static("[dim]RAM[/dim]", classes="spark_label")
+            yield Sparkline([], id="ram_spark", summary_function=max)
+        with Horizontal(classes="spark_row"):
+            yield Static("[dim]CPU[/dim]", classes="spark_label")
+            yield Sparkline([], id="cpu_spark", summary_function=max)
 
     def on_mount(self) -> None:
         self._incus_version = get_incus_version()
@@ -675,16 +679,23 @@ class DashboardScreen(Screen):
         height: 100%;
     }
     #left {
-        height: 1fr;
+        height: 7fr;
         border: round $primary;
         padding: 1;
     }
-    #left Static {
+    #host_text {
         margin-top: 1;
     }
-    #left Sparkline {
-        margin-top: 1;
+    .spark_row {
         height: 3;
+        margin-top: 1;
+    }
+    .spark_label {
+        width: 5;
+        content-align: left middle;
+    }
+    .spark_row Sparkline {
+        width: 1fr;
     }
     #activity {
         height: 1fr;
@@ -707,7 +718,7 @@ class DashboardScreen(Screen):
         height: auto;
     }
     #services {
-        height: 1fr;
+        height: 3fr;
         border: round $primary;
         padding: 0 1;
     }
