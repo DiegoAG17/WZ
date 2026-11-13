@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical
 from textual.events import Click
 from textual.screen import Screen
 from textual.theme import Theme
@@ -314,7 +314,7 @@ def render_bar(fraction: float, width: int = 18) -> str:
 NET_STATUS_LABEL = {
     "ok": "[green]ok[/green]",
     "blocked": "[red]blocked[/red]",
-    "unknown": "[dim]unknown (no running env to test through)[/dim]",
+    "unknown": "[dim]unknown (no env running)[/dim]",
 }
 
 
@@ -328,12 +328,13 @@ def temp_color(celsius: float) -> str:
     return "#00ff41"
 
 
-class ResourcePanel(VerticalScroll):
+class ResourcePanel(Vertical):
     """Host RAM/CPU/disk + network — the btop-style 'host' corner panel.
-    Scrollable (not plain Vertical) because the content now routinely
-    exceeds the available height at small terminal sizes (confirmed
-    directly: at 80x24 the panel's visible region is only 11 rows but the
-    content needs ~22) -- scrolling beats silently clipping real data."""
+    Plain Vertical, no scrollbar -- Diego explicitly wants this panel fully
+    visible with no scroll. Fits at 80x24 now that ServicesPanel (its
+    column-sibling) shrank to height:auto, freeing almost all of the
+    column's height for this panel, plus trimming two redundant caption
+    lines and shortening the longest status string."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -348,9 +349,7 @@ class ResourcePanel(VerticalScroll):
 
     def compose(self) -> ComposeResult:
         yield Static(id="host_text")
-        yield Static("[dim]RAM history (last ~80s)[/dim]", id="ram_spark_label")
         yield Sparkline([], id="ram_spark", summary_function=max)
-        yield Static("[dim]CPU history (last ~80s)[/dim]", id="cpu_spark_label")
         yield Sparkline([], id="cpu_spark", summary_function=max)
 
     def on_mount(self) -> None:
@@ -690,7 +689,8 @@ class DashboardScreen(Screen):
         height: auto;
     }
     #services {
-        height: 1fr;
+        height: auto;
+        max-height: 8;
         border: round $primary;
         padding: 0 1;
     }
@@ -720,12 +720,12 @@ class DashboardScreen(Screen):
         with Horizontal(id="main_row"):
             with Vertical(id="col_left"):
                 yield ResourcePanel(id="left")
-                yield ActivityFeed(id="activity")
+                yield ServicesPanel(id="services")
             with Vertical(id="col_center"):
                 with Vertical(id="center"):
                     yield Static(rendered_logo(self.app.current_theme.primary), id="logo")
                     yield OptionList(*(label for label, _ in MENU_ITEMS), id="menu")
-                yield ServicesPanel(id="services")
+                yield ActivityFeed(id="activity")
             with Vertical(id="col_right"):
                 yield EnvironmentsPanel(id="right")
                 yield AgentsPanel(id="agents_panel")
