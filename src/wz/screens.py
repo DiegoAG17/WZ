@@ -325,14 +325,24 @@ class CreateEnvironmentScreen(Screen):
 
     async def _refresh_os_choices(self, version: str) -> None:
         """Re-populates #os_choice to whatever's actually supported for this
-        Wazuh version -- RadioSet has no clear_options()-style API like
-        OptionList, so this removes and remounts its RadioButton children."""
+        Wazuh version. Swapping individual RadioButton children in place
+        (remove old ones, mount new ones into the same RadioSet) left
+        RadioSet's internal _pressed_button pointing at an orphaned, removed
+        widget -- harmless until something read .pressed_index (e.g.
+        _submit()), which then crashed with 'ValueError: x not in list'
+        trying to find that stale widget in the current node list. Replacing
+        the whole RadioSet widget instead lets Textual initialize its
+        pressed-button tracking fresh, the same way it does on first compose."""
         self._env_distros = supported_env_distros(version)
-        os_set = self.query_one("#os_choice", RadioSet)
-        for child in list(os_set.children):
-            await child.remove()
-        for i, (label, _image, _family) in enumerate(self._env_distros):
-            await os_set.mount(RadioButton(label, value=(i == 0)))
+        old_os_set = self.query_one("#os_choice", RadioSet)
+        parent = old_os_set.parent
+        index = parent.children.index(old_os_set)
+        await old_os_set.remove()
+        new_os_set = RadioSet(
+            *(RadioButton(label, value=(i == 0)) for i, (label, _image, _family) in enumerate(self._env_distros)),
+            id="os_choice",
+        )
+        await parent.mount(new_os_set, before=index)
 
     async def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         if event.radio_set.id == "template_choice":
