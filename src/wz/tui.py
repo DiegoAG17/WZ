@@ -44,19 +44,26 @@ MENU_ITEMS = [
 
 LOGO_TAGLINE = "Wazuh lab environments on Incus — lightweight, fast, disposable."
 
-# No embedded color markup here on purpose: the '#logo' widget's own CSS
-# ('color: $primary; text-style: bold;') paints this, so it re-colors
-# automatically whenever the active theme changes -- same reasoning as the
-# themes below, where only the 'skin' colors vary per theme and anything
-# that needs to mean the same thing regardless of theme (status dots
-# elsewhere, this tagline) stays fixed/dim instead of theme-bound.
-LOGO = rf""" ██╗    ██╗███████╗
+_LOGO_ART = r""" ██╗    ██╗███████╗
  ██║    ██║╚══███╔╝
  ██║ ██ ██║  ███╔╝
  ██║██████║ ███╔╝
  ╚███╔███╔╝███████╗
-  ╚══╝╚══╝ ╚══════╝
-[dim]{LOGO_TAGLINE}[/dim]"""
+  ╚══╝╚══╝ ╚══════╝"""
+
+
+def rendered_logo(primary_hex: str) -> str:
+    """Builds the logo markup with the given color baked in as an inline Rich
+    span, same structure this project has used successfully all along --
+    routing the color through the #logo widget's CSS instead (so it could
+    react to theme changes purely via CSS) looked identical in a plain
+    screenshot but made real terminals render the bold block characters with
+    a doubled/outlined stroke (a classic synthetic-bold artifact some
+    terminals apply when asked to bold glyphs that are already solid blocks).
+    Rebuilding the string per theme change (DashboardScreen subscribes to
+    app.theme_changed_signal) keeps the proven rendering path AND stays
+    theme-reactive -- same technique already used for the chip labels."""
+    return f"[bold {primary_hex}]{_LOGO_ART}[/bold {primary_hex}]\n[dim]{LOGO_TAGLINE}[/dim]"
 
 # warning/error/success are deliberately NOT theme-colored -- they're
 # semantic (same principle as the environment/agent status dots: a color
@@ -373,8 +380,6 @@ class DashboardScreen(Screen):
         text-align: center;
         margin-bottom: 1;
         padding-right: 2;
-        color: $primary;
-        text-style: bold;
     }
     #menu {
         height: auto;
@@ -402,7 +407,7 @@ class DashboardScreen(Screen):
         with Horizontal(id="top_row"):
             yield ResourcePanel(id="left")
             with Vertical(id="center"):
-                yield Static(LOGO, id="logo")
+                yield Static(rendered_logo(self.app.current_theme.primary), id="logo")
                 yield OptionList(*(label for label, _ in MENU_ITEMS), id="menu")
             yield EnvironmentsPanel(id="right")
         yield ActivityFeed(id="activity")
@@ -410,6 +415,10 @@ class DashboardScreen(Screen):
 
     def on_mount(self) -> None:
         self.query_one("#menu", OptionList).highlighted = 0
+        self.app.theme_changed_signal.subscribe(self, self._on_theme_changed)
+
+    def _on_theme_changed(self, theme) -> None:
+        self.query_one("#logo", Static).update(rendered_logo(theme.primary))
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_index is not None:
