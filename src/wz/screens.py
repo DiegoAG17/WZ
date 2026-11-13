@@ -298,12 +298,12 @@ class ConnectScreen(Screen):
         height: 18;
     }
     #connect_list > .option-list--option-highlighted {
-        background: #1a8033;
-        color: #d9ffd9;
+        background: $primary-darken-2;
+        color: $primary-lighten-3;
     }
     #connect_list:focus > .option-list--option-highlighted {
-        background: #1a8033;
-        color: #d9ffd9;
+        background: $primary-darken-2;
+        color: $primary-lighten-3;
     }
     """
 
@@ -326,12 +326,18 @@ class ConnectScreen(Screen):
             opts.add_option(Option("(nothing running — start an environment or agent first)", disabled=True))
             return
 
+        # Read the active theme's primary color fresh each refresh rather than
+        # hardcoding a hex -- Rich markup embedded in option text is static
+        # once built, so this is what makes these chips actually follow a
+        # theme switch (CSS variables like $primary do this automatically for
+        # real CSS rules, but not for plain text content like this).
+        chip = self.app.current_theme.primary
         if running_envs:
-            opts.add_option(Option("[black on #00ff41] ENVIRONMENTS [/black on #00ff41]", disabled=True))
+            opts.add_option(Option(f"[black on {chip}] ENVIRONMENTS [/black on {chip}]", disabled=True))
             for name in running_envs:
                 opts.add_option(Option(name, id=f"shell-{name}"))
         if running_agents:
-            opts.add_option(Option("[black on #00ff41] AGENTS [/black on #00ff41]", disabled=True))
+            opts.add_option(Option(f"[black on {chip}] AGENTS [/black on {chip}]", disabled=True))
             for name in running_agents:
                 opts.add_option(Option(name, id=f"shell-{name}"))
 
@@ -612,12 +618,12 @@ class EnvironmentsScreen(Screen):
         height: 18;
     }
     #env_list > .option-list--option-highlighted {
-        background: #1a8033;
-        color: #d9ffd9;
+        background: $primary-darken-2;
+        color: $primary-lighten-3;
     }
     #env_list:focus > .option-list--option-highlighted {
-        background: #1a8033;
-        color: #d9ffd9;
+        background: $primary-darken-2;
+        color: $primary-lighten-3;
     }
     """
 
@@ -634,12 +640,21 @@ class EnvironmentsScreen(Screen):
         name = path.stem
         if container_exists(name):
             state = container_state(name)
-            # Plain 'green' nearly matched the selected-row highlight
-            # background (#1a8033), making 'running' almost unreadable on
-            # the selected row -- #00ff41 contrasts against both that and
-            # the normal background.
-            color = "#00ff41" if state == "RUNNING" else "yellow"
-            return f"{name}   [{color}]{state.lower()}[/{color}]"
+            if state != "RUNNING":
+                return f"{name}   [red]stopped[/red]"
+            # Checks actual provisioning progress, not just the container's
+            # power state, so a mid-install item shows installing/yellow
+            # instead of looking indistinguishable from a finished one.
+            # Fixed semantic colors (not theme-driven) -- #00ff41 also
+            # contrasts against the selected-row highlight background,
+            # unlike plain 'green' which nearly matched it and made
+            # 'running' almost unreadable on the selected row.
+            prov = provisioning_status(name)
+            if prov == "installing":
+                return f"{name}   [yellow]installing[/yellow]"
+            if prov.startswith("failed"):
+                return f"{name}   [red]failed[/red]"
+            return f"{name}   [#00ff41]running[/#00ff41]"
         return f"{name}   [dim]spec only[/dim]"
 
     def refresh_list(self) -> None:
@@ -654,14 +669,15 @@ class EnvironmentsScreen(Screen):
             opts.add_option(Option("(nothing yet — use Create environment or Add agents)", disabled=True))
             return
 
+        chip = self.app.current_theme.primary
         idx = 0
         if env_specs:
-            opts.add_option(Option("[black on #00ff41] ENVIRONMENTS [/black on #00ff41]", disabled=True))
+            opts.add_option(Option(f"[black on {chip}] ENVIRONMENTS [/black on {chip}]", disabled=True))
             for path in env_specs:
                 opts.add_option(Option(self._label_for(path), id=f"item-{idx}"))
                 idx += 1
         if agent_specs:
-            opts.add_option(Option("[black on #00ff41] AGENTS [/black on #00ff41]", disabled=True))
+            opts.add_option(Option(f"[black on {chip}] AGENTS [/black on {chip}]", disabled=True))
             for path in agent_specs:
                 opts.add_option(Option(self._label_for(path), id=f"item-{idx}"))
                 idx += 1

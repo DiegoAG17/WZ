@@ -20,6 +20,7 @@ from wz.provision import (
     container_state,
     get_container_memory_gb,
     get_ip,
+    provisioning_status,
 )
 from wz.screens import (
     AddAgentScreen,
@@ -41,27 +42,66 @@ MENU_ITEMS = [
     ("Quit", "quit"),
 ]
 
-LOGO = r"""[bold #00ff41] ██╗    ██╗███████╗
+LOGO_TAGLINE = "Wazuh lab environments on Incus — lightweight, fast, disposable."
+
+# No embedded color markup here on purpose: the '#logo' widget's own CSS
+# ('color: $primary; text-style: bold;') paints this, so it re-colors
+# automatically whenever the active theme changes -- same reasoning as the
+# themes below, where only the 'skin' colors vary per theme and anything
+# that needs to mean the same thing regardless of theme (status dots
+# elsewhere, this tagline) stays fixed/dim instead of theme-bound.
+LOGO = rf""" ██╗    ██╗███████╗
  ██║    ██║╚══███╔╝
- ██║ ██ ██║  ███╔╝ 
- ██║██████║ ███╔╝  
+ ██║ ██ ██║  ███╔╝
+ ██║██████║ ███╔╝
  ╚███╔███╔╝███████╗
-  ╚══╝╚══╝ ╚══════╝[/bold #00ff41]
-[dim]Wazuh lab environments on Incus — lightweight, fast, disposable.[/dim]"""
+  ╚══╝╚══╝ ╚══════╝
+[dim]{LOGO_TAGLINE}[/dim]"""
+
+# warning/error/success are deliberately NOT theme-colored -- they're
+# semantic (same principle as the environment/agent status dots: a color
+# that means something specific shouldn't change meaning when the user
+# just wants a different 'skin'). Only primary/secondary/accent/background
+# vary between themes; that's the whole visual personality of each one.
+_SEMANTIC_COLORS = dict(warning="#ffbf00", error="#ff3333", success="#00ff41")
 
 HACKER_THEME = Theme(
     name="hacker",
     primary="#00ff41",
     secondary="#00cc33",
     accent="#39ff14",
-    warning="#ffbf00",
-    error="#ff3333",
-    success="#00ff41",
     foreground="#00ff41",
     background="#000000",
     surface="#001a00",
     panel="#002200",
     dark=True,
+    **_SEMANTIC_COLORS,
+)
+
+RED_OPS_THEME = Theme(
+    name="red-ops",
+    primary="#ff2b2b",
+    secondary="#cc2222",
+    accent="#ff5555",
+    foreground="#ff2b2b",
+    background="#000000",
+    surface="#1a0000",
+    panel="#220000",
+    dark=True,
+    **_SEMANTIC_COLORS,
+)
+
+BLUE_OPS_THEME = Theme(
+    name="blue-ops",
+    primary="#2b8cff",
+    secondary="#1f6fd1",
+    accent="#55aaff",
+    foreground="#2b8cff",
+    background="#000000",
+    surface="#00101a",
+    panel="#001a2b",
+    dark=True,
+    **_SEMANTIC_COLORS,
 )
 
 
@@ -104,6 +144,26 @@ def get_incus_version() -> str:
         return p.stdout.strip() or "?"
     except Exception:
         return "?"
+
+
+# Status colors are fixed/semantic, not theme-driven -- they need to mean the
+# same thing (running/problem/stopped) regardless of which theme ("skin")
+# is active, so hardcoding them here is intentional, not an oversight the
+# way the logo/chip colors elsewhere used to be.
+STATUS_COLORS = {"running": "#00ff41", "installing": "yellow", "failed": "red"}
+
+
+def status_dot(name: str) -> tuple[str, str]:
+    """For a RUNNING container: (status_word, color). Checks actual
+    provisioning progress, not just the container's power state, so a
+    mid-install environment/agent shows 'installing'/yellow instead of
+    looking indistinguishable from one that's actually done."""
+    prov = provisioning_status(name)
+    if prov == "installing":
+        return "installing", STATUS_COLORS["installing"]
+    if prov.startswith("failed"):
+        return "failed", STATUS_COLORS["failed"]
+    return "running", STATUS_COLORS["running"]
 
 
 def format_mem_gb(mem: float | None) -> str:
@@ -220,12 +280,14 @@ class EnvironmentsPanel(Static):
             if container_exists(name):
                 state = container_state(name)
                 if state == "RUNNING":
+                    status_word, color = status_dot(name)
+                    note = f"  [dim]({status_word})[/dim]" if status_word != "running" else ""
                     ip = get_ip(name) or ""
                     mem_text = format_mem_gb(get_container_memory_gb(name))
-                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]  [dim]({os_version})[/dim]")
+                    lines.append(f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]({os_version})[/dim]")
                     lines.append(f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]")
                 else:
-                    lines.append(f"[yellow]●[/yellow] {name}  [dim]({os_version}, stopped)[/dim]")
+                    lines.append(f"[red]●[/red] {name}  [dim]({os_version}, stopped)[/dim]")
             else:
                 lines.append(f"[dim]○ {name}  ({os_version}, spec only)[/dim]")
 
@@ -243,10 +305,12 @@ class EnvironmentsPanel(Static):
             if container_exists(name):
                 state = container_state(name)
                 if state == "RUNNING":
+                    status_word, color = status_dot(name)
+                    note = f"  [dim]({status_word})[/dim]" if status_word != "running" else ""
                     mem_text = format_mem_gb(get_container_memory_gb(name))
-                    lines.append(f"[bold green]●[/bold green] [bold]{name}[/bold]  [dim]→ {target}[/dim]  [cyan]{mem_text}[/cyan]")
+                    lines.append(f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]→ {target}[/dim]  [cyan]{mem_text}[/cyan]")
                 else:
-                    lines.append(f"[yellow]●[/yellow] {name}  [dim](stopped, → {target})[/dim]")
+                    lines.append(f"[red]●[/red] {name}  [dim](stopped, → {target})[/dim]")
             else:
                 lines.append(f"[dim]○ {name}  (spec only, → {target})[/dim]")
         self.update("\n".join(lines))
@@ -309,6 +373,8 @@ class DashboardScreen(Screen):
         text-align: center;
         margin-bottom: 1;
         padding-right: 2;
+        color: $primary;
+        text-style: bold;
     }
     #menu {
         height: auto;
@@ -379,7 +445,8 @@ class WzApp(App):
 
     def on_mount(self) -> None:
         self.activity_log: list[tuple[str, str]] = []
-        self.register_theme(HACKER_THEME)
+        for theme in (HACKER_THEME, RED_OPS_THEME, BLUE_OPS_THEME):
+            self.register_theme(theme)
         self.theme = "hacker"
         self.push_screen(DashboardScreen())
 
