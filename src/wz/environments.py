@@ -12,7 +12,12 @@ import yaml
 from rich.console import Console
 from rich.prompt import IntPrompt, Prompt
 
-from wz.provision import OS_DISTROS, get_bridge_network
+from wz.provision import (
+    OS_DISTROS,
+    SERVER_MEMORY_TIERS,
+    get_bridge_network,
+    parse_custom_memory,
+)
 from wz.versions import OTHER_VERSION_LABEL, load_versions, update_versions
 
 ENV_DIR = Path.home() / "Escritorio" / "wz" / "environments"
@@ -152,6 +157,28 @@ def _pick_os(console: Console) -> tuple[str, str, str]:
     return OS_DISTROS[choice - 1]
 
 
+def _pick_memory(console: Console) -> str:
+    """Returns an Incus memory-limit string, e.g. '4GiB'. Caps the container's
+    own visible RAM, which is what the indexer's auto-sized JVM heap is based
+    on -- see SERVER_MEMORY_TIERS in provision.py for why this matters."""
+    console.print("\n[bold]RAM for this environment?[/bold] [dim](caps the indexer's auto-sized heap)[/dim]")
+    for i, (label, limit) in enumerate(SERVER_MEMORY_TIERS, start=1):
+        console.print(f"  [bold cyan]{i}[/bold cyan]) {label} ({limit})")
+    custom_idx = len(SERVER_MEMORY_TIERS) + 1
+    console.print(f"  [bold cyan]{custom_idx}[/bold cyan]) Custom")
+
+    choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, custom_idx + 1)], show_choices=False)
+    if choice != custom_idx:
+        return SERVER_MEMORY_TIERS[choice - 1][1]
+
+    while True:
+        raw = Prompt.ask("How many GiB of RAM")
+        limit = parse_custom_memory(raw, "GiB")
+        if limit:
+            return limit
+        console.print(f"[red]'{raw}' isn't a positive number.[/red]")
+
+
 def usable_ip_range_hint(iface: ipaddress.IPv4Interface | None) -> str:
     """Human-readable usable-address range for a bridge subnet, e.g.
     ' — usable range 10.154.221.2-10.154.221.254 within 10.154.221.0/24
@@ -223,8 +250,11 @@ def create_environment_wizard(console: Console) -> Path:
         creds = _pick_credentials(console)
 
     # Always asked fresh, even when reusing a template's version/credentials —
-    # two environments can't share the same static IP.
+    # two environments can't share the same static IP, and RAM is a
+    # per-instance resource decision too (how many of these you're running
+    # concurrently varies independently of the template).
     network = _pick_network(console)
+    memory_limit = _pick_memory(console)
 
     ENV_DIR.mkdir(parents=True, exist_ok=True)
     spec_path = ENV_DIR / f"{name}.yaml"
@@ -236,6 +266,7 @@ def create_environment_wizard(console: Console) -> Path:
         "distro_label": distro_label,
         "image": image,
         "pkg_family": pkg_family,
+        "memory_limit": memory_limit,
         "credentials": {
             "admin_username": creds.admin_username,
             "admin_password": creds.admin_password,

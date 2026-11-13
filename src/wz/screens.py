@@ -43,12 +43,15 @@ from wz.environments import (
 )
 from wz.healthcheck import ALL_CHECKS
 from wz.provision import (
+    AGENT_MEMORY_TIERS,
+    SERVER_MEMORY_TIERS,
     container_exists,
     container_state,
     extract_installer_password,
     follow_provision_log,
     get_bridge_network,
     get_ip,
+    parse_custom_memory,
     provisioning_status,
     retry_provisioning,
     start_container,
@@ -247,7 +250,7 @@ class CreateEnvironmentScreen(Screen):
     #template_choice, #version_choice, #os_choice {
         height: 8;
     }
-    #creds_choice, #network_choice {
+    #creds_choice, #network_choice, #memory_choice {
         height: 5;
     }
     """
@@ -299,6 +302,16 @@ class CreateEnvironmentScreen(Screen):
             )
             yield Input(placeholder="e.g. 10.154.221.50", id="network_custom", classes="hidden")
 
+            yield Static(
+                "[bold]RAM for this environment[/bold]  [dim](caps the indexer's auto-sized heap)[/dim]",
+                id="memory_label",
+            )
+            with RadioSet(id="memory_choice"):
+                for label, limit in SERVER_MEMORY_TIERS:
+                    yield RadioButton(f"{label} ({limit})", value=True)
+                yield RadioButton("Custom")
+            yield Input(placeholder="custom RAM, in GiB (e.g. 6)", id="memory_custom", classes="hidden")
+
             yield Static(id="create_status")
             yield Button("Create", id="create_submit", variant="success")
         yield Footer()
@@ -317,6 +330,8 @@ class CreateEnvironmentScreen(Screen):
             self.query_one("#creds_custom", Input).display = event.index == 2
         elif event.radio_set.id == "network_choice":
             self.query_one("#network_custom", Input).display = event.index == 1
+        elif event.radio_set.id == "memory_choice":
+            self.query_one("#memory_custom", Input).display = event.index == len(SERVER_MEMORY_TIERS)
 
     def _set_template_mode(self, using_template: bool) -> None:
         for widget_id in ("version_label", "version_choice", "os_label", "os_choice", "creds_label", "creds_choice"):
@@ -402,6 +417,19 @@ class CreateEnvironmentScreen(Screen):
         else:
             network = {"mode": "dhcp"}
 
+        memory_set = self.query_one("#memory_choice", RadioSet)
+        if memory_set.pressed_index is None:
+            status.update("[red]Pick a RAM tier.[/red]")
+            return
+        if memory_set.pressed_index == len(SERVER_MEMORY_TIERS):
+            raw_mem = self.query_one("#memory_custom", Input).value
+            memory_limit = parse_custom_memory(raw_mem, "GiB")
+            if not memory_limit:
+                status.update(f"[red]'{raw_mem}' isn't a positive number of GiB.[/red]")
+                return
+        else:
+            memory_limit = SERVER_MEMORY_TIERS[memory_set.pressed_index][1]
+
         ENV_DIR.mkdir(parents=True, exist_ok=True)
         spec_path = ENV_DIR / f"{name}.yaml"
         spec = {
@@ -410,6 +438,7 @@ class CreateEnvironmentScreen(Screen):
             "distro_label": distro_label,
             "image": image,
             "pkg_family": pkg_family,
+            "memory_limit": memory_limit,
             "credentials": {"admin_username": admin_username, "admin_password": admin_password},
             "network": network,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -770,6 +799,13 @@ class AddAgentScreen(Screen):
                 for ver, note in load_versions():
                     yield RadioButton(f"{ver}" + (f"  ({note})" if note else ""), value=True)
 
+            yield Static("[bold]RAM for this agent[/bold]", id="agent_memory_label")
+            with RadioSet(id="agent_memory_choice"):
+                for label, limit in AGENT_MEMORY_TIERS:
+                    yield RadioButton(f"{label} ({limit})", value=True)
+                yield RadioButton("Custom")
+            yield Input(placeholder="custom RAM, in MiB (e.g. 768)", id="agent_memory_custom", classes="hidden")
+
             yield Static(id="agent_status")
             yield Button("Create && Deploy", id="agent_submit", variant="success")
             yield LoadingIndicator(id="agent_submit_spinner")
@@ -786,6 +822,8 @@ class AddAgentScreen(Screen):
             self.query_one("#version_custom_choice", RadioSet).display = show_custom
             if show_custom:
                 self.query_one("#version_custom_label", Static).update("[bold]Pick a version[/bold]")
+        elif event.radio_set.id == "agent_memory_choice":
+            self.query_one("#agent_memory_custom", Input).display = event.index == len(AGENT_MEMORY_TIERS)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "agent_submit":
@@ -829,7 +867,20 @@ class AddAgentScreen(Screen):
         else:
             version = manager_version
 
-        spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version)
+        memory_set = self.query_one("#agent_memory_choice", RadioSet)
+        if memory_set.pressed_index is None:
+            status.update("[red]Pick a RAM tier.[/red]")
+            return
+        if memory_set.pressed_index == len(AGENT_MEMORY_TIERS):
+            raw_mem = self.query_one("#agent_memory_custom", Input).value
+            memory_limit = parse_custom_memory(raw_mem, "MiB")
+            if not memory_limit:
+                status.update(f"[red]'{raw_mem}' isn't a positive number of MiB.[/red]")
+                return
+        else:
+            memory_limit = AGENT_MEMORY_TIERS[memory_set.pressed_index][1]
+
+        spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version, memory_limit)
         spec = yaml.safe_load(spec_path.read_text())
         self.app.log_activity(f"Created agent '{name}' ({distro_label}) for '{environment_name}'")
 

@@ -21,8 +21,40 @@ BRIDGE_NAME = "incusbr0"
 # independently grabs ~1/4 of the HOST's RAM as heap -- confirmed directly:
 # on this 30GB host that was a 7.6GB heap, ~10GB RSS for that one process
 # alone. Capping the container's own visible RAM makes that same formula
-# produce a sane lab-sized heap (1GiB here) instead.
-SERVER_MEMORY_LIMIT = "4GiB"
+# produce a sane lab-sized heap instead.
+#
+# (label, incus memory limit). "Minimum" trades indexer stability for
+# footprint -- fine for a quick smoke test, not for anything you'd lean on.
+# "Recommended" (1GiB heap) is the tier verified end-to-end as actually
+# reliable. Custom is handled separately by each picker (free-text GiB).
+SERVER_MEMORY_TIERS: list[tuple[str, str]] = [
+    ("Minimum", "2GiB"),
+    ("Recommended", "4GiB"),
+]
+SERVER_MEMORY_DEFAULT = "4GiB"
+
+# Agents don't run anything memory-hungry (no JVM/indexer) -- these tiers are
+# mostly about letting Diego bound a lab agent's footprint on request, not
+# fixing an actual problem the way the server tiers above do.
+AGENT_MEMORY_TIERS: list[tuple[str, str]] = [
+    ("Minimum", "256MiB"),
+    ("Recommended", "512MiB"),
+]
+AGENT_MEMORY_DEFAULT = "512MiB"
+
+
+def parse_custom_memory(raw: str, unit: str) -> str | None:
+    """A plain positive number (e.g. '6') into an Incus memory-limit string
+    in the given unit ('GiB' for environments, 'MiB' for agents) -- or None
+    if it's not a positive number. Keeps the custom-RAM prompt to a single
+    plain number instead of asking the user to type/parse unit suffixes."""
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return f"{value:g}{unit}"
 
 # (label, incus image alias, package family). Shared by both environments
 # (the all-in-one server) and agents — only Wazuh-supported distros that
@@ -355,11 +387,12 @@ def start_provisioning(console: Console, spec: dict) -> bool:
     version = spec["version"]
     admin_password = spec["credentials"]["admin_password"]
     static_ip = (spec.get("network") or {}).get("ip")
-    # .get() defaults keep specs created before OS selection existed working.
+    # .get() defaults keep specs created before OS selection/RAM tiers existed working.
     image = spec.get("image", "images:ubuntu/22.04")
     pkg_family = spec.get("pkg_family", "apt")
+    memory_limit = spec.get("memory_limit", SERVER_MEMORY_DEFAULT)
 
-    if not launch_container(console, image, name, static_ip, privileged=True, memory_limit=SERVER_MEMORY_LIMIT):
+    if not launch_container(console, image, name, static_ip, privileged=True, memory_limit=memory_limit):
         return False
 
     return _push_and_run_script(console, name, version, admin_password, pkg_family)

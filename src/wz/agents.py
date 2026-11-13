@@ -7,7 +7,14 @@ from pathlib import Path
 import yaml
 from rich.console import Console
 
-from wz.provision import OS_DISTROS, get_ip, host_run, launch_container, push_and_run_script
+from wz.provision import (
+    AGENT_MEMORY_DEFAULT,
+    OS_DISTROS,
+    get_ip,
+    host_run,
+    launch_container,
+    push_and_run_script,
+)
 
 AGENT_DIR = Path.home() / "Escritorio" / "wz" / "agents"
 
@@ -126,6 +133,8 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
     pkg_family = spec["pkg_family"]
     version = spec["version"]
     environment = spec["environment"]
+    # .get() default keeps specs created before RAM tiers existed working.
+    memory_limit = spec.get("memory_limit", AGENT_MEMORY_DEFAULT)
 
     manager_ip = get_ip(environment)
     if not manager_ip:
@@ -135,7 +144,7 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
         )
         return False
 
-    if not launch_container(console, image, name):
+    if not launch_container(console, image, name, memory_limit=memory_limit):
         return False
 
     # Enroll against the environment's Incus DNS name, not its raw IP — Incus's
@@ -181,7 +190,10 @@ def agent_provisioning_status(name: str) -> str:
     return "installing"
 
 
-def write_agent_spec(name: str, distro_label: str, image: str, pkg_family: str, environment: str, version: str) -> Path:
+def write_agent_spec(
+    name: str, distro_label: str, image: str, pkg_family: str, environment: str, version: str,
+    memory_limit: str = AGENT_MEMORY_DEFAULT,
+) -> Path:
     AGENT_DIR.mkdir(parents=True, exist_ok=True)
     spec_path = AGENT_DIR / f"{name}.yaml"
     spec = {
@@ -191,6 +203,7 @@ def write_agent_spec(name: str, distro_label: str, image: str, pkg_family: str, 
         "pkg_family": pkg_family,
         "environment": environment,
         "version": version,
+        "memory_limit": memory_limit,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     spec_path.write_text(yaml.safe_dump(spec, sort_keys=False))
