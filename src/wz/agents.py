@@ -310,6 +310,73 @@ def _deregister_agent_via_api(manager_name: str, agent_name: str) -> tuple[bool,
     return False, f"the API accepted the request but didn't delete agent {agent_id}: {out[:200]}"
 
 
+def wazuh_status_color(status: str) -> str:
+    """Color for a raw Wazuh agent connection status -- used for external
+    agents, which only have this (no container state to fall back on).
+    Handles both the 4.x CLI's phrasing ('Active', 'Never connected') and
+    the 5.x API's snake_case ('never_connected')."""
+    normalized = status.lower().replace("_", "")
+    if normalized.startswith("active"):
+        return "#00ff41"
+    if normalized.startswith("disconnected"):
+        return "red"
+    return "yellow"
+
+
+def list_external_agents(manager_name: str) -> list[dict]:
+    """Agents registered on the manager that wz didn't create -- e.g. a
+    Windows machine enrolled by hand outside this app (Vagrant, a real
+    laptop, whatever). Diffed against wz's own known agent spec names so
+    they're never confused with agents wz can actually start/stop/destroy.
+    Agent 000 (the manager reporting itself as its own first entry, always
+    present in both the CLI and API agent lists) is always excluded."""
+    if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
+        return []
+    known_names = {p.stem for p in list_existing_agent_specs()}
+
+    rc, _ = host_run(["incus", "exec", manager_name, "--", "test", "-x", "/var/ossec/bin/agent_control"])
+    if rc == 0:
+        return _list_external_agents_cli(manager_name, known_names)
+    return _list_external_agents_via_api(manager_name, known_names)
+
+
+def _list_external_agents_cli(manager_name: str, known_names: set[str]) -> list[dict]:
+    rc, out = host_run(["incus", "exec", manager_name, "--", "/var/ossec/bin/agent_control", "-l"])
+    if rc != 0:
+        return []
+    external = []
+    for line in out.splitlines():
+        m = re.search(r"ID:\s*(\d+),\s*Name:\s*(.+?),\s*IP:\s*[^,]+,\s*(.+)$", line.strip())
+        if not m:
+            continue
+        agent_id, name, status = m.groups()
+        if agent_id == "000" or name in known_names:
+            continue
+        external.append({"id": agent_id, "name": name, "status": status})
+    return external
+
+
+def _list_external_agents_via_api(manager_name: str, known_names: set[str]) -> list[dict]:
+    """Wazuh 5.x path -- see _API_AUTH_PREFIX above."""
+    rc, out = host_run([
+        "incus", "exec", manager_name, "--", "bash", "-c",
+        _API_AUTH_PREFIX + 'curl -sk -H "Authorization: Bearer $TOKEN" '
+        '"https://127.0.0.1:55000/agents?select=id,name,status" --max-time 10',
+    ])
+    if rc != 0:
+        return []
+    try:
+        items = json.loads(out)["data"]["affected_items"]
+    except (json.JSONDecodeError, KeyError):
+        return []
+    external = []
+    for item in items:
+        if item.get("id") == "000" or item.get("name") in known_names:
+            continue
+        external.append({"id": item.get("id"), "name": item.get("name"), "status": item.get("status")})
+    return external
+
+
 def deregister_agent_from_manager(manager_name: str, agent_name: str) -> tuple[bool, str]:
     """Removes agent_name's registration from manager_name's own agent
     database, so destroying/recreating an agent doesn't leave a stale

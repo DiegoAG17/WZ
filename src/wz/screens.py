@@ -37,8 +37,10 @@ from wz.agents import (
     deregister_agent_from_manager,
     fetch_available_agent_versions,
     list_existing_agent_specs,
+    list_external_agents,
     retry_agent_provisioning,
     start_agent_provisioning,
+    wazuh_status_color,
     write_agent_spec,
 )
 from wz.environments import (
@@ -1272,7 +1274,19 @@ class EnvironmentsScreen(Screen):
         self._items: list[tuple[str, Path]] = [("env", p) for p in env_specs] + [
             ("agent", p) for p in agent_specs
         ]
-        if not self._items:
+
+        # Agents enrolled by hand against a running manager -- not wz's to
+        # start/stop/destroy, so these are listed read-only (disabled
+        # options, never added to self._items) rather than wired into the
+        # normal env/agent selection dispatch below.
+        external: list[dict] = []
+        if self.show_agents:
+            for path in list_existing_specs():
+                name = path.stem
+                if container_exists(name) and container_state(name) == "RUNNING":
+                    external.extend(list_external_agents(name))
+
+        if not self._items and not external:
             opts.add_option(Option("(nothing yet)", disabled=True))
             return
 
@@ -1288,6 +1302,12 @@ class EnvironmentsScreen(Screen):
             for path in agent_specs:
                 opts.add_option(Option(self._label_for(path), id=f"item-{idx}"))
                 idx += 1
+        if external:
+            opts.add_option(Option(f"[black on {chip}] EXTERNAL AGENTS [/black on {chip}]", disabled=True))
+            for ext in external:
+                color = wazuh_status_color(ext["status"])
+                status_label = ext["status"].replace("_", " ").lower()
+                opts.add_option(Option(f"{ext['name']}   [{color}]{status_label}[/{color}]", disabled=True))
 
         for i in range(opts.option_count):
             if not opts.get_option_at_index(i).disabled:

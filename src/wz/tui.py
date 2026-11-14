@@ -16,7 +16,7 @@ from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
 
-from wz.agents import list_existing_agent_specs
+from wz.agents import list_existing_agent_specs, list_external_agents, wazuh_status_color
 from wz.environments import list_existing_specs
 from wz.provision import (
     check_container_connectivity,
@@ -535,16 +535,29 @@ class AgentsPanel(ClickableLines):
         groups: dict[str, list[Path]] = {}
         for path, target in zip(agent_specs, agent_targets):
             groups.setdefault(target, []).append(path)
-        ordered_envs = [e for e in env_order if e in groups] + sorted(e for e in groups if e not in env_order)
+
+        # Agents enrolled against a manager by hand (outside wz entirely --
+        # a real laptop, a Vagrant VM, whatever) -- surfaced read-only since
+        # wz has no container of its own to start/stop/destroy for these.
+        external_by_env: dict[str, list[dict]] = {}
+        for env_name in env_order:
+            if container_exists(env_name) and container_state(env_name) == "RUNNING":
+                externals = list_external_agents(env_name)
+                if externals:
+                    external_by_env[env_name] = externals
+
+        ordered_envs = [e for e in env_order if e in groups or e in external_by_env] + sorted(
+            e for e in set(groups) | set(external_by_env) if e not in env_order
+        )
 
         lines: list[tuple[str, Callable[[], None] | None]] = []
-        if not agent_specs:
+        if not agent_specs and not external_by_env:
             lines.append(("[dim](none yet)[/dim]", None))
         for env_name in ordered_envs:
             env_path = env_paths.get(env_name)
             open_env = (lambda p=env_path: self.app.push_screen(EnvironmentDetailScreen(p))) if env_path else None
             lines.append((f"[bold]{env_name}[/bold]", open_env))
-            for path in groups[env_name]:
+            for path in groups.get(env_name, []):
                 name = path.stem
                 open_detail = lambda p=path: self.app.push_screen(AgentDetailScreen(p))
                 try:
@@ -562,6 +575,10 @@ class AgentsPanel(ClickableLines):
                         lines.append((f"  [red]●[/red] {name}  [dim](v{version}, stopped)[/dim]", open_detail))
                 else:
                     lines.append((f"  [dim]○ {name}  (v{version}, spec only)[/dim]", open_detail))
+            for ext in external_by_env.get(env_name, []):
+                color = wazuh_status_color(ext["status"])
+                status_label = ext["status"].replace("_", " ").lower()
+                lines.append((f"  [{color}]●[/{color}] {ext['name']}  [dim]({status_label}, external)[/dim]", None))
         self.update_lines(lines)
 
 
