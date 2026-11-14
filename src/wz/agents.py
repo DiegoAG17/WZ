@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -323,6 +324,46 @@ def wazuh_status_color(status: str) -> str:
     return "yellow"
 
 
+# How long a disconnected external agent stays visible before it's hidden
+# entirely. Diego's call: wz doesn't own these (no container to clean up,
+# nothing to act on), so unlike a wz-managed agent -- which stays listed
+# stopped/disconnected indefinitely, since that's something you might
+# restart -- a disconnected external agent is just noise once you've had a
+# moment to notice it went away.
+EXTERNAL_AGENT_HIDE_AFTER_SECONDS = 15
+
+# manager_name -> {agent_name -> first-seen-disconnected timestamp}. Module-
+# level and keyed by manager so both UI surfaces (the dashboard panel's own
+# poll loop and the Manage agents screen's on-demand refresh) see the exact
+# same hide/show state -- there's only one list_external_agents() call site
+# that matters, this dict just needs to survive across repeated calls to it.
+_disconnected_since: dict[str, dict[str, float]] = {}
+
+
+def _filter_stale_disconnected(manager_name: str, external: list[dict]) -> list[dict]:
+    tracker = _disconnected_since.setdefault(manager_name, {})
+    now = time.time()
+    seen_names = {a["name"] for a in external}
+    # Drop tracking for anything that's no longer in the manager's own
+    # agent list at all (deregistered) -- otherwise this dict grows forever.
+    for stale_name in list(tracker):
+        if stale_name not in seen_names:
+            del tracker[stale_name]
+
+    visible = []
+    for agent in external:
+        is_disconnected = agent["status"].lower() == "disconnected"
+        if not is_disconnected:
+            tracker.pop(agent["name"], None)
+            visible.append(agent)
+            continue
+        first_seen = tracker.setdefault(agent["name"], now)
+        if now - first_seen < EXTERNAL_AGENT_HIDE_AFTER_SECONDS:
+            visible.append(agent)
+        # else: been disconnected long enough -- just don't include it.
+    return visible
+
+
 def list_external_agents(manager_name: str) -> list[dict]:
     """Agents registered on the manager that wz didn't create -- e.g. a
     Windows machine enrolled by hand outside this app (Vagrant, a real
@@ -345,7 +386,7 @@ def list_external_agents(manager_name: str) -> list[dict]:
     for agent in external:
         if agent.get("version"):
             agent["version"] = agent["version"].removeprefix("Wazuh v").removeprefix("Wazuh ")
-    return external
+    return _filter_stale_disconnected(manager_name, external)
 
 
 def _agent_version_cli(manager_name: str, agent_id: str) -> str | None:
