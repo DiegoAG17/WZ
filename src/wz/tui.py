@@ -16,8 +16,9 @@ from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
 
-from wz.agents import list_existing_agent_specs, list_external_agents, wazuh_status_color
+from wz.agents import list_existing_agent_specs, list_external_agents, version_tuple, wazuh_status_color
 from wz.environments import list_existing_specs
+from wz.versions import load_versions
 from wz.provision import (
     check_container_connectivity,
     check_wazuh_services,
@@ -683,24 +684,62 @@ class ServicesPanel(ClickableLines):
         self.update_lines(lines)
 
 
-class StalePanel(ClickableLines):
-    """Environments/agents that have been stopped and untouched for a
-    while -- its own panel, placed right under 'services' specifically
-    because that one often has little to show once only one or two
-    environments are running, so the space right below it is where an
-    at-a-glance housekeeping nudge earns its keep. Clicking a hint opens
-    that resource's own detail screen; this never deletes anything on its
-    own, it's a nudge, not an automation."""
+class AdvisePanel(ClickableLines):
+    """General advisory nudges, not just stale resources -- host running low
+    on RAM/disk or hot, a running environment on an older Wazuh version than
+    what's actually available, and stale stopped resources. Placed under
+    'services' specifically because that one often has little to show once
+    only one or two environments are running. Purely informational: nothing
+    here ever acts automatically, every line either just states a fact or
+    clicks through to wherever you'd actually go to do something about it."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.border_title = "stale"
+        self.border_title = "advise"
 
     def on_mount(self) -> None:
-        self.set_interval(30.0, self.refresh_stale)
-        self.refresh_stale()
+        self.set_interval(15.0, self.refresh_advice)
+        self.refresh_advice()
 
-    def refresh_stale(self) -> None:
+    def refresh_advice(self) -> None:
+        lines: list[tuple[str, Callable[[], None] | None]] = []
+
+        # Host resource warnings -- the exact same red-tier thresholds the
+        # host panel's own gauges already use (render_bar/temp_color), so
+        # "advised here" and "shown red up there" can never disagree.
+        total_kb, avail_kb = read_meminfo()
+        if total_kb:
+            mem_fraction = max(total_kb - avail_kb, 0) / total_kb
+            if mem_fraction >= 0.85:
+                lines.append((f"[red]●[/red] Host RAM at {mem_fraction * 100:.0f}% — running low", None))
+        disk = shutil.disk_usage("/")
+        if disk.total:
+            disk_fraction = disk.used / disk.total
+            if disk_fraction >= 0.85:
+                lines.append((f"[red]●[/red] Host disk at {disk_fraction * 100:.0f}% — running low", None))
+        cpu_temp = read_cpu_temp_c()
+        if cpu_temp is not None and cpu_temp >= 80:
+            lines.append((f"[red]●[/red] CPU at {cpu_temp:.0f}°C — running hot", None))
+
+        # An environment running an older Wazuh version than the latest
+        # known stable -- compared against the cached version list, not a
+        # live GitHub fetch on every refresh (that's still an explicit,
+        # user-triggered action via "Check for new Wazuh versions").
+        versions = load_versions()
+        latest_stable = next((v for v, note in versions if note == "latest stable"), None)
+        if latest_stable:
+            for path in list_existing_specs():
+                try:
+                    current = yaml.safe_load(path.read_text()).get("version")
+                except Exception:
+                    continue
+                if current and version_tuple(current) < version_tuple(latest_stable):
+                    lines.append((
+                        f"[yellow]●[/yellow] {path.stem} on Wazuh {current} — {latest_stable} available",
+                        lambda: self.app.push_screen(VersionsScreen()),
+                    ))
+
+        # Stale, stopped-a-while resources.
         stale = []
         for path, screen_cls in [(p, EnvironmentDetailScreen) for p in list_existing_specs()] + [
             (p, AgentDetailScreen) for p in list_existing_agent_specs()
@@ -711,17 +750,14 @@ class StalePanel(ClickableLines):
             age = days_since_last_used(name)
             if age is not None and age >= STALE_THRESHOLD_DAYS:
                 stale.append((name, age, path, screen_cls))
-
-        if not stale:
-            self.update_lines([("[dim](nothing stale)[/dim]", None)])
-            return
-
-        lines: list[tuple[str, Callable[[], None] | None]] = []
         for name, age, path, screen_cls in sorted(stale, key=lambda s: -s[1]):
             lines.append((
-                f"{name}  [dim](stopped {age:.0f}d)[/dim]",
+                f"[dim]●[/dim] {name} stopped {age:.0f}d — maybe destroy?",
                 lambda p=path, c=screen_cls: self.app.push_screen(c(p)),
             ))
+
+        if not lines:
+            lines.append(("[dim](nothing to flag)[/dim]", None))
         self.update_lines(lines)
 
 
@@ -795,7 +831,7 @@ class DashboardScreen(Screen):
         border: round $primary;
         padding: 0 1;
     }
-    #stale {
+    #advise {
         height: 1fr;
         border: round $primary;
         padding: 0 1;
@@ -827,7 +863,7 @@ class DashboardScreen(Screen):
             with Vertical(id="col_left"):
                 yield ResourcePanel(id="left")
                 yield ServicesPanel(id="services")
-                yield StalePanel(id="stale")
+                yield AdvisePanel(id="advise")
             with Vertical(id="col_center"):
                 with Vertical(id="center"):
                     yield Static(rendered_logo(self.app.current_theme.primary), id="logo")
