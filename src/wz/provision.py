@@ -720,6 +720,31 @@ def check_wazuh_services(name: str) -> dict[str, bool]:
     return {k: (lines_out[i].strip() == "active" if i < len(lines_out) else False) for i, k in enumerate(keys)}
 
 
+# Daemons that stay off by design in a single-node AIO lab (clustering,
+# agentless devices, mail/syslog/third-party-integration alerting) -- not
+# running is the correct state for these, not a failure to surface as red.
+OPTIONAL_MANAGER_DAEMONS = {
+    "wazuh-clusterd", "wazuh-agentlessd", "wazuh-maild", "wazuh-integratord", "wazuh-csyslogd",
+}
+
+
+def manager_daemon_status(name: str) -> list[tuple[str, bool, bool]]:
+    """Per-daemon breakdown for a manager container, straight from
+    wazuh-control's own status output (not hardcoded -- different Wazuh
+    versions ship a different daemon set, confirmed directly: 4.14.10's
+    output here has no wazuh-reportd, even though the Wazuh dashboard's own
+    UI shows one). Returns (daemon_name, is_running, is_optional) triples in
+    wazuh-control's own order."""
+    _, out = host_run(["incus", "exec", name, "--", "/var/ossec/bin/wazuh-control", "status"])
+    daemons = []
+    for line in out.strip().splitlines():
+        m = re.match(r"(wazuh-\S+)\s+(is running|not running)", line.strip())
+        if m:
+            daemon, state = m.groups()
+            daemons.append((daemon, state == "is running", daemon in OPTIONAL_MANAGER_DAEMONS))
+    return daemons
+
+
 def tail_provision_log(name: str, lines: int = 20) -> str:
     rc, out = host_run(["incus", "exec", name, "--", "tail", "-n", str(lines), "/root/provision.log"])
     return out if rc == 0 else "(log not available yet)"

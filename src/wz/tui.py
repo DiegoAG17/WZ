@@ -32,6 +32,7 @@ from wz.screens import (
     AgentDetailScreen,
     AgentsMenuScreen,
     ConnectScreen,
+    DaemonStatusScreen,
     EnvironmentDetailScreen,
     EnvironmentsMenuScreen,
     GoldenImagesScreen,
@@ -618,14 +619,19 @@ class ActivityFeed(RichLog):
         self._shown = len(log)
 
 
-class ServicesPanel(Static):
+class ServicesPanel(ClickableLines):
     """Per-environment Wazuh service health -- indexer/manager/dashboard,
     not just whether the container itself is running. This is real,
     non-obvious information: a container can be fully 'RUNNING' while one
     of its three Wazuh services is actually down inside it (confirmed
     directly earlier this session, e.g. the dashboard-before-manager boot
     race), and that was previously only visible by drilling into a specific
-    environment's detail screen -- this surfaces it at a glance instead."""
+    environment's detail screen -- this surfaces it at a glance instead.
+    Clicking a row drills into that manager's full daemon breakdown
+    (DaemonStatusScreen) -- the indexer/dashboard dots above stay as the
+    whole picture for those (single-process services, nothing to drill
+    into), it's specifically the manager that has internal daemons worth
+    seeing individually."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -639,20 +645,21 @@ class ServicesPanel(Static):
         specs = list_existing_specs()
         running = [p.stem for p in specs if container_exists(p.stem) and container_state(p.stem) == "RUNNING"]
         if not running:
-            self.update("[dim](no environments running)[/dim]")
+            self.update_lines([("[dim](no environments running)[/dim]", None)])
             return
 
         def dot(ok: bool) -> str:
             return "[#00ff41]●[/#00ff41]" if ok else "[red]●[/red]"
 
-        lines = []
+        lines: list[tuple[str, Callable[[], None] | None]] = []
         for name in running:
             health = check_wazuh_services(name)
-            lines.append(
+            text = (
                 f"[bold]{name}[/bold]   indexer {dot(health['indexer'])}   "
                 f"manager {dot(health['manager'])}   dashboard {dot(health['dashboard'])}"
             )
-        self.update("\n".join(lines))
+            lines.append((text, lambda n=name: self.app.push_screen(DaemonStatusScreen(n))))
+        self.update_lines(lines)
 
 
 class DashboardScreen(Screen):

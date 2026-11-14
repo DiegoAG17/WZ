@@ -63,6 +63,7 @@ from wz.provision import (
     launch_shell_in_new_terminal,
     list_golden_images,
     list_snapshots,
+    manager_daemon_status,
     parse_custom_memory,
     prepare_golden_image,
     provisioning_status,
@@ -162,6 +163,55 @@ def start_shell(screen: Screen, name: str) -> None:
     good enough to keep as an option at all), notifying success/failure."""
     ok, message = launch_shell_in_new_terminal(name)
     screen.notify(message, severity="information" if ok else "error")
+
+
+class DaemonStatusScreen(Screen):
+    """Per-daemon breakdown for one manager -- the drill-down behind
+    clicking an environment on the dashboard's services panel, which only
+    ever showed the indexer/manager/dashboard tri-state. Optional daemons
+    (clustering, agentless, mail/syslog alerting -- all off by design in a
+    single-node AIO lab) are dimmed instead of shown red, so an empty lab
+    doesn't look broken."""
+
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    #daemon_grid {
+        height: 1fr;
+    }
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.env_name = name
+
+    def compose(self) -> ComposeResult:
+        yield Header(icon="")
+        yield Static(f"[bold]Daemons: {self.env_name}[/bold]  [dim](updates live — esc to go back)[/dim]")
+        yield Static(id="daemon_grid")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.set_interval(5.0, self.refresh_daemons)
+        self.refresh_daemons()
+
+    def refresh_daemons(self) -> None:
+        daemons = manager_daemon_status(self.env_name)
+        grid = self.query_one("#daemon_grid", Static)
+        if not daemons:
+            grid.update("[dim](container not reachable)[/dim]")
+            return
+
+        chips = []
+        for name, running, optional in daemons:
+            if running:
+                dot = "[#00ff41]●[/#00ff41]"
+            elif optional:
+                dot = "[dim]●[/dim]"
+            else:
+                dot = "[red]●[/red]"
+            chips.append(f"{dot} {name}")
+        grid.update("    ".join(chips))
 
 
 class LogScreen(Screen):
