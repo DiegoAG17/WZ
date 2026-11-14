@@ -1,8 +1,6 @@
 <p align="center">
   <img src="assets/wz-logo.png" width="280" alt="wz logo">
 </p>
-
-<h3 align="center">wz</h3>
 <p align="center">Wazuh lab environments on Incus — lightweight, fast, disposable.</p>
 
 ---
