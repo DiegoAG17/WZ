@@ -343,10 +343,12 @@ def environment_service_memory_gb(name: str) -> dict[str, float] | None:
     actually using the RAM instead of the one combined number
     get_container_memory_gb() already gives. Grouped by each process's own
     binary path, confirmed directly against a real running environment:
-    the single java process under /usr/share/wazuh-indexer, the single
-    node process under /usr/share/wazuh-dashboard, and everything else
-    under /var/ossec plus filebeat (ships logs to the indexer, part of the
-    manager's own footprint) summed as 'manager'."""
+    the indexer's own processes under /usr/share/wazuh-indexer, the
+    dashboard's under /usr/share/wazuh-dashboard, and everything else under
+    /var/ossec (4.x) or /var/wazuh-manager (5.x -- confirmed directly it
+    moved there entirely, /var/ossec doesn't exist at all on a real 5.x
+    install) plus filebeat (4.x only; 5.x has no filebeat process at all,
+    ships data a different way) summed as 'manager'."""
     rc, out = host_run(["incus", "exec", name, "--", "ps", "-eo", "rss,args", "--no-headers"])
     if rc != 0:
         return None
@@ -364,7 +366,7 @@ def environment_service_memory_gb(name: str) -> dict[str, float] | None:
             totals["indexer"] += rss_kb
         elif "/wazuh-dashboard/" in cmd:
             totals["dashboard"] += rss_kb
-        elif "/var/ossec/" in cmd or "/filebeat" in cmd:
+        elif "/var/ossec/" in cmd or "/var/wazuh-manager/" in cmd or "/filebeat" in cmd:
             totals["manager"] += rss_kb
     return {k: v / 1024 / 1024 for k, v in totals.items()}
 
@@ -798,13 +800,21 @@ def check_wazuh_services(name: str) -> dict[str, bool]:
 
 
 def manager_daemon_status(name: str) -> list[tuple[str, bool]]:
-    """Per-daemon breakdown for a manager container, straight from
-    wazuh-control's own status output (not hardcoded -- different Wazuh
+    """Per-daemon breakdown for a manager container, straight from the
+    control script's own status output (not hardcoded -- different Wazuh
     versions ship a different daemon set, confirmed directly: 4.14.10's
     output here has no wazuh-reportd, even though the Wazuh dashboard's own
-    UI shows one). Returns (daemon_name, is_running) pairs in wazuh-control's
-    own order."""
-    _, out = host_run(["incus", "exec", name, "--", "/var/ossec/bin/wazuh-control", "status"])
+    UI shows one). 5.x moved the whole manager out of /var/ossec entirely
+    (confirmed directly: that path doesn't exist at all on a real 5.x
+    install) and renamed the control script itself
+    (wazuh-manager-control, under /var/wazuh-manager/bin/) -- but its
+    'status' output uses the identical '<name> is/not running...' format,
+    so the same parsing works for both once the right binary is found.
+    Returns (daemon_name, is_running) pairs in the control script's own
+    order."""
+    rc, _ = host_run(["incus", "exec", name, "--", "test", "-x", "/var/ossec/bin/wazuh-control"])
+    control_bin = "/var/ossec/bin/wazuh-control" if rc == 0 else "/var/wazuh-manager/bin/wazuh-manager-control"
+    _, out = host_run(["incus", "exec", name, "--", control_bin, "status"])
     daemons = []
     for line in out.strip().splitlines():
         m = re.match(r"(wazuh-\S+)\s+(is running|not running)", line.strip())
