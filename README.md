@@ -40,3 +40,7 @@ wz               # launches the dashboard
 `wz` with no arguments launches the TUI dashboard. `wz --help` lists the plain-terminal subcommands for scripting.
 
 For everything else — every screen, every command, and how to connect external Windows agents — open **Manual** from the home menu.
+
+## License
+
+[MIT](LICENSE)
