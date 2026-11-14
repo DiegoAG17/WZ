@@ -87,22 +87,33 @@ def agent_memory_default(pkg_family: str) -> str:
 #   4.x (current):  Amazon Linux 2/2023, CentOS Stream 10, RHEL 7/8/9/10,
 #                   Ubuntu 16.04/18.04/20.04/22.04/24.04
 #   5.x (5.0-rc):   Amazon Linux 2023, RHEL 9/10, Ubuntu 24.04/26.04
-# Of what OS_DISTROS actually offers images for, that narrows to the sets
+# Of what OS_DISTROS actually offers images for, that narrows to the lists
 # below. This only applies to ENVIRONMENTS (the indexer-bearing AIO
 # server) -- agents keep the full OS_DISTROS list unfiltered, since the
 # much lighter wazuh-agent package has its own, broader OS support that
 # doesn't depend on the indexer's requirements.
-_ENV_OS_ALLOWED_V4 = {"Ubuntu 22.04", "Ubuntu 24.04", "Amazon Linux 2023", "CentOS Stream 10"}
-_ENV_OS_ALLOWED_V5 = {"Ubuntu 24.04", "Ubuntu 26.04", "Amazon Linux 2023"}
+#
+# Ordered, not just a set -- the first entry is the recommended distro for
+# that major and becomes the default pre-selected option when creating an
+# environment (see supported_env_distros() below). Per Diego: 4.x should
+# default to Ubuntu 24.04 (not jump straight to 26.04, which the indexer
+# doesn't support there); 5.x should default to Ubuntu 26.04, now that an
+# image for it actually exists.
+_ENV_OS_ALLOWED_V4 = ["Ubuntu 24.04", "Ubuntu 22.04", "CentOS Stream 10", "Amazon Linux 2023"]
+_ENV_OS_ALLOWED_V5 = ["Ubuntu 26.04", "Ubuntu 24.04", "Amazon Linux 2023"]
 
 
 def supported_env_distros(version: str) -> list[tuple[str, str, str]]:
     """OS_DISTROS filtered to what's actually listed as supported for the
-    indexer at this Wazuh version. Unknown/future majors fall back to the
-    narrower 5.x-style set rather than assuming broad compatibility."""
+    indexer at this Wazuh version, ordered with the recommended distro
+    first (that order is what makes it the default pre-selected option
+    when creating an environment, not OS_DISTROS's own declaration order).
+    Unknown/future majors fall back to the narrower 5.x-style set rather
+    than assuming broad compatibility."""
     major = version.split(".")[0]
     allowed = _ENV_OS_ALLOWED_V4 if major == "4" else _ENV_OS_ALLOWED_V5
-    return [d for d in OS_DISTROS if d[0] in allowed]
+    by_label = {d[0]: d for d in OS_DISTROS}
+    return [by_label[label] for label in allowed if label in by_label]
 
 
 def parse_custom_memory(raw: str, unit: str) -> str | None:
