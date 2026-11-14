@@ -1092,6 +1092,13 @@ class EnvironmentsScreen(Screen):
     def on_mount(self) -> None:
         self.refresh_list()
 
+    def on_screen_resume(self) -> None:
+        # Fires every time this screen becomes active again, including when
+        # popping back from a detail screen after a stop/destroy -- unlike a
+        # push_screen(..., callback=...), which only fires on self.dismiss(),
+        # never on the plain app.pop_screen() the "esc: Back" binding uses.
+        self.refresh_list()
+
     def _label_for(self, path: Path) -> str:
         name = path.stem
         if container_exists(name):
@@ -1149,9 +1156,9 @@ class EnvironmentsScreen(Screen):
         idx = int(event.option_id.removeprefix("item-"))
         kind, path = self._items[idx]
         if kind == "env":
-            self.app.push_screen(EnvironmentDetailScreen(path), callback=lambda _: self.refresh_list())
+            self.app.push_screen(EnvironmentDetailScreen(path))
         else:
-            self.app.push_screen(AgentDetailScreen(path), callback=lambda _: self.refresh_list())
+            self.app.push_screen(AgentDetailScreen(path))
 
 
 class EnvironmentDetailScreen(Screen):
