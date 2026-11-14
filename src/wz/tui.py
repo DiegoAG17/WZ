@@ -88,7 +88,7 @@ MENU_ITEMS = [
     ("Golden images", "golden_images"),
     ("Check for new Wazuh versions", "check_versions"),
     ("Healthcheck", "healthcheck"),
-    ("Help", "help"),
+    ("Manual", "help"),
     ("Quit", "quit"),
 ]
 

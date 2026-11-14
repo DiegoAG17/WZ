@@ -770,7 +770,7 @@ class HelpMenuScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header(icon="")
-        yield Static("[bold]Help[/bold]")
+        yield Static("[bold]Manual[/bold]")
         yield OptionList(*self._ITEMS, id="help_menu")
         yield Footer()
 
@@ -846,7 +846,7 @@ class HelpScreen(Screen):
         yield Footer()
 
     async def on_mount(self) -> None:
-        self.sub_title = self._group or "Help"
+        self.sub_title = self._group or "Manual"
         self._filtered: list[tuple[str, str, str, list[tuple[str, str]]]] = []
         await self._populate_index(self._all_sections())
 
