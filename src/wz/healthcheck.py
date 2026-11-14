@@ -154,6 +154,57 @@ def check_firewalld_bridge() -> Check:
     )
 
 
+def check_ip_forwarding() -> Check:
+    """Without this, the host never routes packets between incusbr0 and the
+    internet-facing interface at all -- environments launch fine but have no
+    outbound network access, regardless of how correct the firewalld config
+    is. Confirmed as one of the root causes in the original networking saga."""
+    try:
+        with open("/proc/sys/net/ipv4/ip_forward") as fh:
+            val = fh.read().strip()
+    except Exception:
+        return Check("IP forwarding", False, "could not read /proc/sys/net/ipv4/ip_forward")
+    if val == "1":
+        return Check("IP forwarding", True, "enabled")
+    return Check(
+        "IP forwarding", False, f"disabled (ip_forward={val}) — environments won't reach the internet",
+        fix="echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-incus-forward.conf && sudo sysctl --system",
+    )
+
+
+def check_firewalld_policy() -> Check:
+    """'incusbr0 is trusted' alone doesn't guarantee outbound internet access
+    -- firewalld's newer policy-object model (the hard-to-discover part of
+    the original networking saga) separately needs a policy allowing the
+    trusted zone to forward+masquerade outward. Checks every existing
+    policy's actual ingress/masquerade settings rather than looking for a
+    specific policy name, since wz itself named its own 'incus-out' but
+    anything satisfying the same two properties works just as well."""
+    if not shutil.which("firewall-cmd"):
+        return Check("firewalld forwarding policy", True, "firewalld not in use")
+    rc, out = _run(["firewall-cmd", "--get-policies"])
+    if rc != 0:
+        return Check("firewalld forwarding policy", False, "could not query firewalld policies")
+    for policy in out.split():
+        _, ingress = _run(["firewall-cmd", f"--policy={policy}", "--list-ingress-zones"])
+        _, masquerade = _run(["firewall-cmd", f"--policy={policy}", "--query-masquerade"])
+        if "trusted" in ingress.split() and masquerade.strip() == "yes":
+            return Check("firewalld forwarding policy", True, f"'{policy}' forwards+masquerades the trusted zone")
+    return Check(
+        "firewalld forwarding policy", False,
+        "no firewalld policy forwards+masquerades the trusted zone — environments may have no "
+        "internet access even though incusbr0 itself looks trusted",
+        fix=(
+            "sudo firewall-cmd --permanent --new-policy=incus-out "
+            "&& sudo firewall-cmd --permanent --policy=incus-out --set-target=ACCEPT "
+            "&& sudo firewall-cmd --permanent --policy=incus-out --add-ingress-zone=trusted "
+            "&& sudo firewall-cmd --permanent --policy=incus-out --add-egress-zone=ANY "
+            "&& sudo firewall-cmd --permanent --policy=incus-out --add-masquerade "
+            "&& sudo firewall-cmd --reload"
+        ),
+    )
+
+
 def check_hostname_resolution() -> Check:
     """Optional: lets you reach environments by name (e.g. 'wazuh') instead of
     IP. Incus already registers each container's hostname in its own dnsmasq —
@@ -171,6 +222,39 @@ def check_hostname_resolution() -> Check:
     )
 
 
+def check_dns_persistence() -> Check:
+    """The resolvectl dns/domain config above is live/in-memory only -- it
+    isn't written to any config file, so a NetworkManager restart or reboot
+    silently resets it (confirmed directly: this happened mid-session once
+    already). A systemd unit re-applying it after incus.service starts is
+    the fix; this just checks that unit is actually installed and enabled,
+    not that the live config happens to be correct right now (the check
+    above already covers that)."""
+    rc, out = _run(["systemctl", "is-enabled", "wz-incus-dns.service"])
+    if rc == 0 and out.strip() == "enabled":
+        return Check("DNS routing survives reboots", True, "wz-incus-dns.service enabled")
+    return Check(
+        "DNS routing survives reboots", False,
+        "wz-incus-dns.service not installed/enabled — hostname resolution above can silently reset",
+        fix=(
+            "sudo tee /etc/systemd/system/wz-incus-dns.service > /dev/null << UNIT\n"
+            "[Unit]\n"
+            "Description=Apply Incus bridge DNS routing for .incus hostnames\n"
+            "After=incus.service\n"
+            "Requires=incus.service\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "ExecStart=/usr/bin/resolvectl dns incusbr0 $(incus network get incusbr0 ipv4.address | cut -d/ -f1)\n"
+            "ExecStart=/usr/bin/resolvectl domain incusbr0 '~incus'\n"
+            "RemainAfterExit=yes\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+            "UNIT\n"
+            "sudo systemctl daemon-reload && sudo systemctl enable --now wz-incus-dns.service"
+        ),
+    )
+
+
 ALL_CHECKS = [
     check_incus_installed,
     check_incus_service,
@@ -180,7 +264,10 @@ ALL_CHECKS = [
     check_btrfs_compression,
     check_vm_max_map_count,
     check_firewalld_bridge,
+    check_ip_forwarding,
+    check_firewalld_policy,
     check_hostname_resolution,
+    check_dns_persistence,
 ]
 
 
