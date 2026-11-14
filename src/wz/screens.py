@@ -19,7 +19,11 @@ from textual.widgets import (
     Footer,
     Header,
     Input,
+    Label,
+    ListItem,
+    ListView,
     LoadingIndicator,
+    Markdown,
     OptionList,
     RadioButton,
     RadioSet,
@@ -81,6 +85,7 @@ from wz.provision import (
     restart_wazuh_service,
     restore_snapshot,
     retry_provisioning,
+    show_command_in_new_terminal,
     show_password_in_new_terminal,
     start_container,
     start_provisioning,
@@ -454,6 +459,455 @@ class VersionsScreen(Screen):
         save_versions(versions)
         self._populate(versions)
         status.update(f"[green]Updated — {len(versions)} versions cached.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# Help -- an in-app manual, reachable from the home page. Deliberately covers
+# USE only (every screen/command/concept), never installation of wz itself --
+# that lives wherever wz was set up from, not in the tool it's documenting.
+# Content is grouped into three sections (shown as one browsable index with a
+# search box, per how Diego asked for it): the UI manual, the command manual
+# (the plain-terminal 'wz ...' subcommands), and external Windows agents --
+# the one workflow with no in-app button at all, since enrollment happens
+# entirely on the Windows/Vagrant side.
+#
+# Each entry is (group, title, body_markdown, commands), where commands is a
+# list of (label, shell_text) pairs rendered as buttons under the body --
+# clicking one opens that exact text in a new terminal tab via
+# show_command_in_new_terminal() so it can be mouse-selected and copied (the
+# TUI's own alt-screen swallows mouse selection, same reason
+# show_password_in_new_terminal() already does this for admin passwords).
+# ---------------------------------------------------------------------------
+
+HELP_SECTIONS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
+    (
+        "UI manual", "Dashboard overview",
+        "The home screen has three columns.\n\n"
+        "- **Left**: host Resources (RAM/disk/CPU), per-environment Services "
+        "(daemon health), and Advise (warnings and suggestions).\n"
+        "- **Center**: the logo, the main menu, and an Activity feed of what "
+        "wz has done recently.\n"
+        "- **Right**: Environments, Agents, and a Snapshots summary.\n\n"
+        "Most lines across every panel are clickable — they jump straight to "
+        "the relevant detail screen instead of making you go through the menu.",
+        [],
+    ),
+    (
+        "UI manual", "Environments",
+        "**Environments** is where Wazuh managers/all-in-one installs live. "
+        "From the menu or the right-hand panel you can create a new one, or "
+        "open an existing one to:\n\n"
+        "- Shell in, restart service(s), stop/start, destroy\n"
+        "- Set/unset it as the **primary environment** (see below)\n"
+        "- Open its dashboard in a browser and copy its admin password into "
+        "a new terminal tab (ready to paste into the login form)\n"
+        "- Check daemon status and per-service resource usage (see "
+        "'Per-environment resources')\n\n"
+        "An environment can be an all-in-one install or (once provisioned) "
+        "just a manager — agents enroll against it from the Agents menu.",
+        [],
+    ),
+    (
+        "UI manual", "Primary environment",
+        "Exactly one environment can be marked **★ primary** at a time, from "
+        "its detail screen ('Set as primary' / 'Unset as primary'). It only "
+        "controls one thing: which environment the Advise panel checks for "
+        "available Wazuh upgrades. There's no other behavior difference — "
+        "unmarked environments work exactly the same.",
+        [],
+    ),
+    (
+        "UI manual", "Agents",
+        "**Agents** created from this menu run as their own lightweight "
+        "containers, installed and enrolled automatically against an "
+        "environment you pick (optionally into one or more groups). The menu "
+        "lets you create, retry a failed install, check install status, or "
+        "deregister an agent.\n\n"
+        "This is separate from **external agents** — see the next section.",
+        [],
+    ),
+    (
+        "UI manual", "External agents",
+        "An **external agent** is any Wazuh agent enrolled against one of "
+        "your environments from outside wz — a real machine, or a Vagrant/"
+        "VirtualBox VM (Windows agents, in practice). wz doesn't create or "
+        "manage these; it only shows them, read-only, in a dedicated "
+        "'EXTERNAL AGENTS' section under the Agents menu and the "
+        "Environments list — name, live connection status, and Wazuh "
+        "version.\n\n"
+        "Once an external agent disconnects, it stays visible for **15 "
+        "seconds** and then drops off the list — it reappears instantly if "
+        "it reconnects before that. The idea is that an external agent is "
+        "noise once it's gone, not something wz needs to track forever.\n\n"
+        "For how to actually set one up, see the General manual's "
+        "'Connecting external Windows agents' topic.",
+        [],
+    ),
+    (
+        "UI manual", "Connect (shell / ssh)",
+        "Opens a shell into any running environment or agent container in a "
+        "new terminal tab, without going through its detail screen first — "
+        "a shortcut for when you already know which one you want.",
+        [],
+    ),
+    (
+        "UI manual", "Snapshots",
+        "Instant **btrfs copy-on-write filesystem snapshots** of an "
+        "environment — taking one of a multi-GB install is near-instant and "
+        "costs effectively no extra disk until something changes. Use them "
+        "before a risky change (an upgrade, a config edit) so you can "
+        "restore back in seconds if it goes wrong.",
+        [],
+    ),
+    (
+        "UI manual", "Golden images",
+        "A golden image is a pre-downloaded Wazuh offline-install bundle for "
+        "a given (version, package family). Prepare one once, and every "
+        "future create/retry of an environment with that same version uses "
+        "it automatically — no separate step needed afterward. Scoped to "
+        "environments only (agent installs are a single ~13MB package "
+        "already, not worth pre-caching).",
+        [],
+    ),
+    (
+        "UI manual", "Check for new Wazuh versions",
+        "Shows the locally cached list of Wazuh versions. Press the button "
+        "on that screen to refresh it against GitHub's real releases. This "
+        "cache also refreshes automatically once a day in the background, "
+        "and is what the Advise panel compares your primary environment "
+        "against.",
+        [],
+    ),
+    (
+        "UI manual", "Healthcheck",
+        "Runs a set of host-readiness checks (Incus itself, storage, "
+        "kernel tunables, firewalld/networking, Docker conflicts, DNS) and "
+        "shows pass/fail plus a suggested fix command for each failure. "
+        "**wz never runs a fix for you** — it only shows the command so you "
+        "can read it and run it yourself. The same checks run from the "
+        "terminal via `wz healthcheck`.",
+        [],
+    ),
+    (
+        "UI manual", "Advise panel",
+        "A running advisory panel on the home screen, refreshed every 15 "
+        "seconds:\n\n"
+        "- Host RAM/disk ≥85% or CPU temperature ≥80°C warnings\n"
+        "- A Wazuh upgrade notice if your **primary environment** is behind "
+        "the latest cached stable version\n"
+        "- Stopped environments nobody has touched in 7+ days, as a cleanup "
+        "hint\n\n"
+        "Every line is clickable straight through to the relevant screen.",
+        [],
+    ),
+    (
+        "UI manual", "Per-environment resources",
+        "Open an environment → its daemon status screen to see, below the "
+        "daemon grid, a live breakdown of RAM used by each service "
+        "(indexer/manager/dashboard) and one shared disk figure for the "
+        "whole container (all-in-one installs share one filesystem, so "
+        "there's no meaningful per-service disk split). Disk usage takes a "
+        "couple of seconds to measure and fills in once ready.",
+        [],
+    ),
+    (
+        "UI manual", "Keyboard shortcuts",
+        "Every menu's options are numbered in on-screen order — press the "
+        "digit instead of navigating with arrows+Enter. Numbers shift "
+        "automatically if a menu's option list ever changes. **Escape** goes "
+        "back a screen from anywhere. Clicking any line directly also works "
+        "wherever the cursor shows it's clickable.",
+        [],
+    ),
+    (
+        "Command manual", "wz",
+        "Running `wz` with no arguments launches this dashboard — the same "
+        "thing a desktop-icon launch does. Every subcommand below is a "
+        "plain-terminal equivalent of something the dashboard already does, "
+        "meant for scripting or quick one-offs without opening the full UI.",
+        [("Launch the dashboard", "wz")],
+    ),
+    (
+        "Command manual", "wz healthcheck",
+        "Runs the exact same checks as the dashboard's Healthcheck screen "
+        "and prints pass/fail plus fix commands straight to the terminal — "
+        "useful for scripting (e.g. running it before provisioning anything) "
+        "or when you just want the output in your scrollback.",
+        [("Run healthcheck", "wz healthcheck")],
+    ),
+    (
+        "Command manual", "wz create",
+        "A plain-terminal wizard that creates a new environment — the same "
+        "logic as the dashboard's 'Create environment', just without the "
+        "TUI, for scripting.",
+        [("Create an environment", "wz create")],
+    ),
+    (
+        "Command manual", "wz manage",
+        "A plain-terminal menu for managing existing environments (start/"
+        "stop/destroy/etc.) — the scripting equivalent of opening "
+        "Environments in the dashboard.",
+        [("Manage environments", "wz manage")],
+    ),
+    (
+        "Command manual", "wz agent create",
+        "A plain-terminal wizard that creates and enrolls a new agent "
+        "container — the scripting equivalent of the dashboard's "
+        "Agents → Create.",
+        [("Create an agent", "wz agent create")],
+    ),
+    (
+        "Command manual", "wz agent manage",
+        "A plain-terminal menu for managing existing agent containers — the "
+        "scripting equivalent of opening Agents in the dashboard.",
+        [("Manage agents", "wz agent manage")],
+    ),
+    (
+        "General manual", "Connecting external Windows agents",
+        "A Windows machine (typically a Vagrant/VirtualBox VM, since that's "
+        "what Windows usually runs under on this kind of host) isn't an "
+        "Incus container, so wz can't create or control it — but a real "
+        "Wazuh agent on it can still enroll against one of your wz-managed "
+        "environments and show up in the dashboard as an **external agent** "
+        "(see the UI manual section of that name).\n\n"
+        "There are two parts to getting this working: a **one-time host "
+        "network bridge** between Vagrant/VirtualBox's network and Incus's "
+        "`incusbr0` bridge (so the two sides can even reach each other), and "
+        "then the actual **agent install + enrollment** on the Windows side.",
+        [],
+    ),
+    (
+        "General manual", "One-time host network bridge",
+        "VirtualBox VMs and Incus containers live on two separate virtual "
+        "networks — the host has to act as a router between them. These are "
+        "the real commands behind wz's own Healthcheck entries for this "
+        "(`firewalld / incusbr0`, `IP forwarding`, `firewalld forwarding "
+        "policy`, `firewalld masquerade (default zone)`); re-running "
+        "Healthcheck is the fastest way to confirm all four are already in "
+        "place before troubleshooting anything on the Windows side. **wz "
+        "never runs these for you** — copy each one below into a real "
+        "terminal and run it yourself, in order:\n\n"
+        "1. Put `incusbr0` in firewalld's trusted zone.\n"
+        "2. Turn on kernel IP forwarding, persistently.\n"
+        "3. Add a firewalld policy that forwards+masquerades the trusted "
+        "zone outward.\n"
+        "4. Make sure masquerade is enabled on whatever your *real* default "
+        "zone is (it's often **not** literally called 'public' — always ask "
+        "firewalld, never assume).\n\n"
+        "Your Vagrant VM's adapter (host-only or bridged, set in its "
+        "Vagrantfile) then just needs an IP route to the host — check with "
+        "a `ping` from inside the VM to `incusbr0`'s own gateway address "
+        "(`incus network get incusbr0 ipv4.address`) once these are in "
+        "place.",
+        [
+            ("1. Trust incusbr0 in firewalld",
+             "sudo firewall-cmd --permanent --zone=trusted --change-interface=incusbr0 && sudo firewall-cmd --reload"),
+            ("2. Enable IP forwarding (persistent)",
+             "echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-incus-forward.conf && sudo sysctl --system"),
+            ("3. Add forwarding/masquerade policy",
+             "sudo firewall-cmd --permanent --new-policy=incus-out "
+             "&& sudo firewall-cmd --permanent --policy=incus-out --set-target=ACCEPT "
+             "&& sudo firewall-cmd --permanent --policy=incus-out --add-ingress-zone=trusted "
+             "&& sudo firewall-cmd --permanent --policy=incus-out --add-egress-zone=ANY "
+             "&& sudo firewall-cmd --permanent --policy=incus-out --add-masquerade "
+             "&& sudo firewall-cmd --reload"),
+            ("4. Masquerade on the real default zone",
+             "zone=$(firewall-cmd --get-default-zone) && sudo firewall-cmd --zone=\"$zone\" --add-masquerade --permanent && sudo firewall-cmd --reload"),
+        ],
+    ),
+    (
+        "General manual", "Installing & enrolling the agent",
+        "Environments are reachable by DNS name (`<environment-name>.incus`) "
+        "rather than raw IP — the same address form wz's own 'Open in "
+        "browser' and internal agent enrollment both use, since it keeps "
+        "working even if the container's IP ever changes. This needs the "
+        "'hostname resolution' Healthcheck entry in place to resolve from "
+        "the host itself; from inside a separate VM, use the environment's "
+        "actual IP instead (`incus list <environment-name>`) unless that VM "
+        "also uses the host as its DNS server.\n\n"
+        "On Wazuh 5.x (and some 4.x managers with password-based "
+        "enrollment turned on), authd needs a registration password — read "
+        "it straight from the manager container with the command below "
+        "(tries the 5.x path first, falls back to 4.x) before you enroll.\n\n"
+        "Then, on the Windows VM (PowerShell, as Administrator): download "
+        "the agent MSI matching your manager's Wazuh version, install it "
+        "pointed at the manager address (and registration password, if any), "
+        "and start the service. Adjust the version number in the download "
+        "URL to match your manager.",
+        [
+            ("Read the manager's registration password",
+             "incus exec <environment-name> -- sh -c 'cat /etc/wazuh-manager/authd.pass 2>/dev/null || cat /var/ossec/etc/authd.pass 2>/dev/null'"),
+            ("Install + enroll (PowerShell, as Administrator)",
+             "Invoke-WebRequest -Uri https://packages.wazuh.com/4.x/windows/wazuh-agent-4.14.5-1.msi -OutFile $env:tmp\\wazuh-agent.msi\n"
+             "msiexec.exe /i $env:tmp\\wazuh-agent.msi /q "
+             "WAZUH_MANAGER='<environment-name>.incus' "
+             "WAZUH_REGISTRATION_PASSWORD='<password-from-above-if-any>'\n"
+             "NET START WazuhSvc"),
+        ],
+    ),
+    (
+        "General manual", "Verifying & lifecycle",
+        "Once enrolled, the agent appears within a few seconds under "
+        "Agents → **EXTERNAL AGENTS** in the dashboard, with its live "
+        "connection status and Wazuh version. If it doesn't show up, re-run "
+        "Healthcheck first (networking is by far the most common cause), "
+        "then double-check the manager address and registration password "
+        "used during install.\n\n"
+        "When you shut the Windows VM down or disconnect it, the agent "
+        "stays visible for 15 seconds after Wazuh marks it disconnected, "
+        "then drops off the list automatically — it's not deregistered from "
+        "the manager, just hidden from this view once it's no longer live.",
+        [],
+    ),
+]
+
+
+class HelpMenuScreen(Screen):
+    _ITEMS = ["UI manual", "Command manual", "General manual"]
+    BINDINGS = [("escape", "app.pop_screen", "Back")] + [
+        (str(i + 1), f"select({i})", label) for i, label in enumerate(_ITEMS)
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield Header(icon="")
+        yield Static("[bold]Help[/bold]")
+        yield OptionList(*self._ITEMS, id="help_menu")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.query_one("#help_menu", OptionList).highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_index is not None:
+            self.run_menu_action(event.option_index)
+
+    def action_select(self, index: int) -> None:
+        self.run_menu_action(index)
+
+    def run_menu_action(self, index: int) -> None:
+        self.app.push_screen(HelpScreen(group=self._ITEMS[index]))
+
+
+class HelpScreen(Screen):
+    """An in-app manual: a searchable table of contents on the left, the
+    selected section's text on the right, with any real shell commands that
+    section mentions offered as 'open in a new terminal tab' buttons below
+    the text (so they can be mouse-selected and copied — see
+    show_command_in_new_terminal())."""
+
+    BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    CSS = """
+    HelpScreen #help_row {
+        height: 1fr;
+    }
+    HelpScreen #help_index {
+        width: 36;
+        border: round $primary;
+    }
+    HelpScreen #help_detail {
+        border: round $primary;
+        padding: 0 1;
+    }
+    HelpScreen #help_body_scroll {
+        height: 1fr;
+    }
+    HelpScreen #help_commands {
+        height: auto;
+        padding-top: 1;
+    }
+    HelpScreen #help_commands Button {
+        width: 1fr;
+        margin-bottom: 1;
+    }
+    """
+
+    def __init__(self, group: str | None = None, **kwargs) -> None:
+        """group=None browses every manual; a specific group (e.g. 'UI
+        manual') scopes both the index and the search box to just that one,
+        for the per-manual entry points on HelpMenuScreen."""
+        super().__init__(**kwargs)
+        self._group = group
+
+    def _all_sections(self) -> list[tuple[str, str, str, list[tuple[str, str]]]]:
+        if self._group is None:
+            return HELP_SECTIONS
+        return [s for s in HELP_SECTIONS if s[0] == self._group]
+
+    def compose(self) -> ComposeResult:
+        yield Header(icon="")
+        yield Input(placeholder="Search the manual...", id="help_search")
+        with Horizontal(id="help_row"):
+            yield ListView(id="help_index")
+            with Vertical(id="help_detail"):
+                with VerticalScroll(id="help_body_scroll"):
+                    yield Markdown(id="help_body")
+                yield Vertical(id="help_commands")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        self.sub_title = self._group or "Help"
+        self._filtered: list[tuple[str, str, str, list[tuple[str, str]]]] = []
+        await self._populate_index(self._all_sections())
+
+    async def _populate_index(self, sections: list[tuple[str, str, str, list[tuple[str, str]]]]) -> None:
+        # ListView.clear()/append() are async (items are real mounted
+        # widgets, unlike OptionList's virtual options) -- awaiting each one
+        # is required, otherwise a repopulate can mount a new 'help_item_N'
+        # before the old one with the same id has actually been removed,
+        # which Textual rejects as a duplicate widget id.
+        self._filtered = sections
+        list_view = self.query_one("#help_index", ListView)
+        await list_view.clear()
+        current_group = None
+        for i, (group, title, _body, _commands) in enumerate(sections):
+            if group != current_group:
+                header = ListItem(Label(f"[bold]{group}[/bold]"), disabled=True)
+                header.can_focus = False
+                await list_view.append(header)
+                current_group = group
+            await list_view.append(ListItem(Label(title), id=f"help_item_{i}"))
+        if sections:
+            await self._show_section(sections[0])
+            for index, item in enumerate(list_view.children):
+                if isinstance(item, ListItem) and not item.disabled:
+                    list_view.index = index
+                    break
+
+    async def _show_section(self, section: tuple[str, str, str, list[tuple[str, str]]]) -> None:
+        group, title, body, commands = section
+        await self.query_one("#help_body", Markdown).update(f"## {title}\n\n*{group}*\n\n{body}")
+        commands_box = self.query_one("#help_commands", Vertical)
+        await commands_box.remove_children()
+        for label, command_text in commands:
+            await commands_box.mount(Button(f"Copy: {label}", classes="help_copy_button"))
+        self._current_commands = commands
+
+    async def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if event.item.id is None or not event.item.id.startswith("help_item_"):
+            return
+        index = int(event.item.id.removeprefix("help_item_"))
+        await self._show_section(self._filtered[index])
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        query = event.value.strip().lower()
+        sections = self._all_sections()
+        if not query:
+            await self._populate_index(sections)
+            return
+        matches = [
+            s for s in sections
+            if query in s[0].lower() or query in s[1].lower() or query in s[2].lower()
+        ]
+        await self._populate_index(matches)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if "help_copy_button" not in event.button.classes:
+            return
+        index = list(self.query("#help_commands Button")).index(event.button)
+        label, command_text = self._current_commands[index]
+        ok, message = show_command_in_new_terminal(label, command_text)
+        self.notify(message, severity="information" if ok else "error")
 
 
 # ---------------------------------------------------------------------------

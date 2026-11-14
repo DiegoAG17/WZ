@@ -956,6 +956,25 @@ def show_password_in_new_terminal(name: str, username: str, password: str) -> tu
     return ok, (f"Password for '{name}' opened in a new terminal tab." if ok else message)
 
 
+def show_command_in_new_terminal(title: str, command: str) -> tuple[bool, str]:
+    """Same 'select to copy' pattern as show_password_in_new_terminal(),
+    generalized for arbitrary (often multi-line) command blocks from the
+    Help manual. Written to a temp file and cat'd rather than inlined into
+    the display command itself -- manual commands routinely contain quotes,
+    '$', and heredocs that would otherwise need fragile re-escaping just to
+    survive being passed through bash -c."""
+    with tempfile.NamedTemporaryFile(mode="w", prefix="wz-help-", suffix=".txt", delete=False) as f:
+        f.write(command.strip() + "\n")
+        path = f.name
+    display_cmd = (
+        f"cat {shlex.quote(path)}; echo; "
+        f"echo 'Select the text above with your mouse to copy it.'; "
+        f"read -p 'Press Enter to close...'; rm -f {shlex.quote(path)}"
+    )
+    ok, message = _launch_in_new_terminal(display_cmd, f"wz help: {title}")
+    return ok, (f"'{title}' opened in a new terminal tab." if ok else message)
+
+
 # Instance snapshots are a native Incus feature -- on this host's btrfs-backed
 # storage pool they're real copy-on-write filesystem snapshots, not copies:
 # confirmed directly, a snapshot of a real multi-GB Wazuh environment took

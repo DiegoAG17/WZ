@@ -39,6 +39,7 @@ from wz.screens import (
     EnvironmentsMenuScreen,
     GoldenImagesScreen,
     HealthcheckScreen,
+    HelpMenuScreen,
     SnapshotManageScreen,
     SnapshotsScreen,
     VersionsScreen,
@@ -87,6 +88,7 @@ MENU_ITEMS = [
     ("Golden images", "golden_images"),
     ("Check for new Wazuh versions", "check_versions"),
     ("Healthcheck", "healthcheck"),
+    ("Help", "help"),
     ("Quit", "quit"),
 ]
 
@@ -919,6 +921,8 @@ class DashboardScreen(Screen):
             self.app.push_screen(HealthcheckScreen())
         elif action == "check_versions":
             self.app.push_screen(VersionsScreen())
+        elif action == "help":
+            self.app.push_screen(HelpMenuScreen())
         else:
             self.notify(f"'{action}' isn't wired up yet — coming soon.", severity="warning")
 
