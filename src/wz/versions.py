@@ -8,8 +8,16 @@ from pathlib import Path
 
 from rich.console import Console
 
+from wz.agents import version_tuple
+
 CACHE_PATH = Path.home() / "Escritorio" / "wz" / ".cache" / "wazuh_versions.json"
 GITHUB_RELEASES_URL = "https://api.github.com/repos/wazuh/wazuh/releases?per_page=15"
+
+# wz's own version, separate from the Wazuh-version cache above. Uses the
+# tags API, not releases -- wz's tags are plain 'git tag' pushes with no
+# GitHub Release object created, so /releases would just come back empty.
+WZ_VERSION_CACHE_PATH = Path.home() / "Escritorio" / "wz" / ".cache" / "wz_self_version.json"
+WZ_REPO_TAGS_URL = "https://api.github.com/repos/DiegoAG17/WZ/tags?per_page=10"
 
 # Fallback list, used until the cache is populated or if the network fetch fails.
 # Source: https://documentation.wazuh.com/current/release-notes/index.html (checked 2026-11-12)
@@ -89,6 +97,52 @@ def refresh_versions_if_stale(max_age_hours: float = 24) -> None:
         return
     if versions:
         save_versions(versions)
+
+
+def fetch_latest_wz_tag() -> str | None:
+    """Query DiegoAG17/WZ's tags for the highest version tag (e.g. 'v1.0.0'
+    -> '1.0.0'). Sorted by parsed version, not API order -- the tags API
+    doesn't guarantee newest-first, and won't once there's more than one
+    release branch worth of tags."""
+    req = urllib.request.Request(
+        WZ_REPO_TAGS_URL,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "wz-cli"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        tags = json.loads(resp.read().decode())
+    versions = [t["name"].lstrip("v") for t in tags if t.get("name", "").lstrip("v")]
+    if not versions:
+        return None
+    return max(versions, key=version_tuple)
+
+
+def load_cached_wz_tag() -> str | None:
+    if WZ_VERSION_CACHE_PATH.exists():
+        try:
+            return json.loads(WZ_VERSION_CACHE_PATH.read_text()).get("latest")
+        except Exception:
+            return None
+    return None
+
+
+def save_wz_tag(tag: str) -> None:
+    WZ_VERSION_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    WZ_VERSION_CACHE_PATH.write_text(json.dumps({"latest": tag}))
+
+
+def refresh_wz_version_if_stale(max_age_hours: float = 24) -> None:
+    """Same silent best-effort pattern as refresh_versions_if_stale(), for
+    wz's own 'new version available' advisory instead of Wazuh's."""
+    if WZ_VERSION_CACHE_PATH.exists():
+        age_hours = (time.time() - WZ_VERSION_CACHE_PATH.stat().st_mtime) / 3600
+        if age_hours < max_age_hours:
+            return
+    try:
+        tag = fetch_latest_wz_tag()
+    except Exception:
+        return
+    if tag:
+        save_wz_tag(tag)
 
 
 def update_versions(console: Console) -> list[tuple[str, str]] | None:

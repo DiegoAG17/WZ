@@ -917,21 +917,27 @@ def _launch_in_new_terminal(shell_cmd: str, title: str) -> tuple[bool, str]:
     return False, f"No supported terminal emulator found (tried: {tried})."
 
 
-def open_in_browser(name: str) -> tuple[bool, str]:
-    """Opens the environment's dashboard via its Incus DNS name
-    (<name>.incus), not its raw IP -- stays correct even if the
-    environment's IP ever changes (same reasoning already used for agent
-    enrollment). Relies on the one-time host DNS setup from healthcheck's
-    'hostname resolution' check."""
+def open_url_in_browser(url: str) -> tuple[bool, str]:
+    """Shared by open_in_browser() and the Advise panel's 'new wz version'
+    nudge -- both just need to hand a URL to whatever the desktop's default
+    browser is."""
     if not shutil.which("xdg-open"):
         return False, "No 'xdg-open' found to launch a browser."
-    url = f"https://{name}.incus/"
     try:
         subprocess.Popen(["xdg-open", url], start_new_session=True,
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as e:
         return False, f"Failed to open browser: {e}"
     return True, f"Opened {url}"
+
+
+def open_in_browser(name: str) -> tuple[bool, str]:
+    """Opens the environment's dashboard via its Incus DNS name
+    (<name>.incus), not its raw IP -- stays correct even if the
+    environment's IP ever changes (same reasoning already used for agent
+    enrollment). Relies on the one-time host DNS setup from healthcheck's
+    'hostname resolution' check."""
+    return open_url_in_browser(f"https://{name}.incus/")
 
 
 def launch_shell_in_new_terminal(name: str) -> tuple[bool, str]:

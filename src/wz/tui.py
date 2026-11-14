@@ -16,9 +16,10 @@ from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
 
+from wz import __version__ as WZ_VERSION
 from wz.agents import list_existing_agent_specs, list_external_agents, version_tuple, wazuh_status_color
 from wz.environments import get_primary_environment, list_existing_specs
-from wz.versions import load_versions, refresh_versions_if_stale
+from wz.versions import load_cached_wz_tag, load_versions, refresh_versions_if_stale, refresh_wz_version_if_stale
 from wz.provision import (
     check_container_connectivity,
     check_wazuh_services,
@@ -28,6 +29,7 @@ from wz.provision import (
     get_container_memory_gb,
     get_ip,
     list_snapshots,
+    open_url_in_browser,
     provisioning_status,
 )
 from wz.screens import (
@@ -752,6 +754,16 @@ class AdvisePanel(ClickableLines):
                         lambda: self.app.push_screen(VersionsScreen()),
                     ))
 
+        # wz's own version, against the latest tag on github.com/DiegoAG17/WZ
+        # (cache kept current once a day by refresh_wz_version_if_stale(), see
+        # WzApp.on_mount -- same pattern as the Wazuh version cache above).
+        latest_wz = load_cached_wz_tag()
+        if latest_wz and version_tuple(WZ_VERSION) < version_tuple(latest_wz):
+            lines.append((
+                f"[yellow]●[/yellow] wz {WZ_VERSION} installed — {latest_wz} available on GitHub",
+                lambda: open_url_in_browser("https://github.com/DiegoAG17/WZ/releases"),
+            ))
+
         # Stale, stopped-a-while resources.
         stale = []
         for path, screen_cls in [(p, EnvironmentDetailScreen) for p in list_existing_specs()] + [
@@ -957,6 +969,8 @@ class WzApp(App):
         # already refreshed within the last day. Backgrounded since it's a
         # network call and nothing on screen needs to wait on it.
         self.run_worker(refresh_versions_if_stale, thread=True)
+        # Same thing, for wz's own "new version available" advisory.
+        self.run_worker(refresh_wz_version_if_stale, thread=True)
 
     def log_activity(self, message: str) -> None:
         self.activity_log.append((datetime.now().strftime("%H:%M:%S"), message))
