@@ -159,40 +159,35 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(event.button.id == "confirm")
 
 
-class RestartChoiceScreen(ModalScreen[str | None]):
-    """Which Wazuh service(s) to restart on a manager -- dismisses with
-    'manager'/'indexer'/'dashboard'/'all', or None on cancel."""
+class RestartChoiceScreen(Screen[str | None]):
+    """Which Wazuh service(s) to restart on a manager -- a full page rather
+    than a centered modal, since a 4-button row didn't fit a modal's usual
+    width (confirmed directly: it clipped "Dashboard" to "Das" at normal
+    terminal sizes). Dismisses with 'manager'/'indexer'/'dashboard'/'all',
+    or None on cancel/escape."""
 
-    CSS = """
-    RestartChoiceScreen {
-        align: center middle;
-    }
-    #restart_box {
-        width: 60;
-        height: auto;
-        border: round $warning;
-        padding: 1 2;
-        background: $surface;
-    }
-    #restart_buttons {
-        height: auto;
-        align: right middle;
-        margin-top: 1;
-    }
-    """
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    _CHOICES = [("Manager", "manager"), ("Indexer", "indexer"), ("Dashboard", "dashboard"), ("All", "all")]
+
+    def __init__(self, env_name: str) -> None:
+        super().__init__()
+        self.env_name = env_name
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="restart_box"):
-            yield Static("Restart which service?")
-            with Horizontal(id="restart_buttons"):
-                yield Button("Cancel", id="cancel")
-                yield Button("Manager", id="manager")
-                yield Button("Indexer", id="indexer")
-                yield Button("Dashboard", id="dashboard")
-                yield Button("All", id="all", variant="warning")
+        yield Header(icon="")
+        yield Static(f"[bold]Restart which service on '{self.env_name}'?[/bold]")
+        yield OptionList(*(label for label, _ in self._CHOICES), id="restart_options")
+        yield Footer()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(None if event.button.id == "cancel" else event.button.id)
+    def on_mount(self) -> None:
+        self.query_one("#restart_options", OptionList).highlighted = 0
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self._CHOICES[event.option_index][1])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 def start_shell(screen: Screen, name: str) -> None:
@@ -240,7 +235,11 @@ class DaemonStatusScreen(Screen):
         chips = []
         for name, running in daemons:
             dot = "[#00ff41]●[/#00ff41]" if running else "[red]●[/red]"
-            chips.append(f"{dot} {name}")
+            # No space between the dot and its name -- Rich's wrapper
+            # splits on a non-breaking space too (confirmed directly: it's
+            # a plain word-splitter, not real Unicode line-breaking), so the
+            # only reliable fix is no breakable character between them.
+            chips.append(f"{dot}{name}")
         grid.update("    ".join(chips))
 
 
@@ -1364,7 +1363,7 @@ class EnvironmentDetailScreen(Screen):
                     apply_restart, f"Restarting {service}...", disable=(opts,),
                 )
 
-            self.app.push_screen(RestartChoiceScreen(), do_restart)
+            self.app.push_screen(RestartChoiceScreen(self.env_name), do_restart)
 
         elif action == "retry":
             self.app.log_activity(f"Retrying install on '{self.env_name}'")
