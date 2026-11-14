@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import sys
 import time
 import yaml
 from collections import deque
@@ -816,12 +815,17 @@ class WzApp(App):
         # The terminal's own window title otherwise shows the full launch
         # command (python3 .../wz) rather than anything app-like -- this is
         # a standard OSC escape sequence, not a Textual/Rich feature, since
-        # neither exposes a window-title hook on App itself. Most shells
+        # neither exposes a window-title hook on App itself. Must go through
+        # the driver's own write() (same writer thread Textual itself uses
+        # for all terminal output), not plain sys.stdout -- confirmed
+        # directly in Textual's LinuxDriver source that it owns a dedicated
+        # output channel separate from stdout, so a raw sys.stdout.write()
+        # here doesn't reliably reach the real terminal at all. Most shells
         # don't restore the previous title on exit (confirmed: bash doesn't,
         # fish does) -- harmless in practice since most default .bashrc
         # prompts already set their own title on every new prompt anyway.
-        sys.stdout.write("\033]0;wz\007")
-        sys.stdout.flush()
+        if self._driver is not None:
+            self._driver.write("\033]0;wz\007")
         self.activity_log: list[tuple[str, str]] = []
         for theme in (HACKER_THEME, RED_OPS_THEME, BLUE_OPS_THEME):
             self.register_theme(theme)
