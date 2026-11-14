@@ -1149,9 +1149,9 @@ class EnvironmentsScreen(Screen):
         idx = int(event.option_id.removeprefix("item-"))
         kind, path = self._items[idx]
         if kind == "env":
-            self.app.push_screen(EnvironmentDetailScreen(path))
+            self.app.push_screen(EnvironmentDetailScreen(path), callback=lambda _: self.refresh_list())
         else:
-            self.app.push_screen(AgentDetailScreen(path))
+            self.app.push_screen(AgentDetailScreen(path), callback=lambda _: self.refresh_list())
 
 
 class EnvironmentDetailScreen(Screen):
