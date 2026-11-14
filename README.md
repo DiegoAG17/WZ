@@ -11,7 +11,7 @@
 
 ## Features
 
-- Create and manage disposable Wazuh environments — all-in-one or manager-only
+- Create and manage disposable Wazuh all-in-one environments across a growing list of OSes (Ubuntu, Debian, Rocky, AlmaLinux, CentOS Stream, Amazon Linux, openSUSE)
 - Create and manage agents, auto-enrolled against any environment
 - Tracks real external agents too (e.g. a Windows VM via Vagrant), shown read-only alongside the ones `wz` manages
 - Instant btrfs snapshots, and golden images for fast offline installs

@@ -494,17 +494,17 @@ HELP_SECTIONS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
     ),
     (
         "UI manual", "Environments",
-        "**Environments** is where Wazuh managers/all-in-one installs live. "
-        "From the menu or the right-hand panel you can create a new one, or "
-        "open an existing one to:\n\n"
+        "**Environments** are full all-in-one Wazuh installs (indexer + "
+        "manager + dashboard in one container). From the menu or the "
+        "right-hand panel you can create a new one, or open an existing "
+        "one to:\n\n"
         "- Shell in, restart service(s), stop/start, destroy\n"
         "- Set/unset it as the **primary environment** (see below)\n"
         "- Open its dashboard in a browser and copy its admin password into "
         "a new terminal tab (ready to paste into the login form)\n"
         "- Check daemon status and per-service resource usage (see "
         "'Per-environment resources')\n\n"
-        "An environment can be an all-in-one install or (once provisioned) "
-        "just a manager — agents enroll against it from the Agents menu.",
+        "Agents enroll against an environment from the Agents menu.",
         [],
     ),
     (
