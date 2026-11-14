@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
+from rich.cells import cell_len
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
@@ -217,12 +218,19 @@ class DaemonStatusScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Header(icon="")
-        yield Static(f"[bold]Daemons: {self.env_name}[/bold]  [dim](updates live — esc to go back)[/dim]")
+        yield Static(f"[bold]Daemons: {self.env_name}[/bold]")
         yield Static(id="daemon_grid")
         yield Footer()
 
     def on_mount(self) -> None:
         self.set_interval(5.0, self.refresh_daemons)
+        # The widget has no real size yet at this point (layout hasn't run),
+        # so an immediate call here would wrap against a fallback width
+        # instead of the real one (confirmed directly) -- call_after_refresh
+        # waits until the first layout pass has actually sized it.
+        self.call_after_refresh(self.refresh_daemons)
+
+    def on_resize(self) -> None:
         self.refresh_daemons()
 
     def refresh_daemons(self) -> None:
@@ -232,15 +240,30 @@ class DaemonStatusScreen(Screen):
             grid.update("[dim](container not reachable)[/dim]")
             return
 
-        chips = []
-        for name, running in daemons:
-            dot = "[#00ff41]●[/#00ff41]" if running else "[red]●[/red]"
-            # No space between the dot and its name -- Rich's wrapper
-            # splits on a non-breaking space too (confirmed directly: it's
-            # a plain word-splitter, not real Unicode line-breaking), so the
-            # only reliable fix is no breakable character between them.
-            chips.append(f"{dot}{name}")
-        grid.update("    ".join(chips))
+        # Rich's own word-wrap splits on any whitespace character -- including
+        # a non-breaking space (confirmed directly: it's a plain `\s`-based
+        # word-splitter, not real Unicode line-breaking) -- so "<dot> <name>"
+        # can't be kept together just by picking a different space character.
+        # Wrapping chip-by-chip ourselves is the only reliable way to get a
+        # real, readable space in each chip while still letting the grid as a
+        # whole wrap across lines.
+        chips = [(f"{'[#00ff41]●[/#00ff41]' if running else '[red]●[/red]'} {name}", cell_len(f"● {name}"))
+                 for name, running in daemons]
+        width = grid.size.width or 100
+        sep = "    "
+        lines: list[str] = []
+        current: list[str] = []
+        current_len = 0
+        for text, length in chips:
+            add_len = length + (len(sep) if current else 0)
+            if current and current_len + add_len > width:
+                lines.append(sep.join(current))
+                current, current_len, add_len = [], 0, length
+            current.append(text)
+            current_len += add_len
+        if current:
+            lines.append(sep.join(current))
+        grid.update("\n".join(lines))
 
 
 class LogScreen(Screen):
