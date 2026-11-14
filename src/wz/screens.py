@@ -236,7 +236,7 @@ class DaemonStatusScreen(Screen):
 
     CSS = """
     #daemon_grid {
-        height: 1fr;
+        height: auto;
     }
     """
 
