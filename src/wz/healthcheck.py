@@ -154,6 +154,60 @@ def check_firewalld_bridge() -> Check:
     )
 
 
+def check_masquerade_default_zone() -> Check:
+    """The original saga's hardest-earned, most counterintuitive lesson:
+    the host's actual default zone is often NOT literally called 'public'
+    (confirmed directly on this exact host: it's 'FedoraWorkstation') --
+    hardcoding that name anywhere, including in a healthcheck, would
+    silently check/fix the wrong zone. Always ask firewalld for the real
+    default zone name first, never assume it."""
+    if not shutil.which("firewall-cmd"):
+        return Check("firewalld masquerade (default zone)", True, "firewalld not in use")
+    rc, zone = _run(["firewall-cmd", "--get-default-zone"])
+    if rc != 0 or not zone.strip():
+        return Check("firewalld masquerade (default zone)", False, "could not determine the default zone")
+    zone = zone.strip()
+    _, masquerade = _run(["firewall-cmd", f"--zone={zone}", "--query-masquerade"])
+    if masquerade.strip() == "yes":
+        return Check("firewalld masquerade (default zone)", True, f"enabled on '{zone}'")
+    return Check(
+        "firewalld masquerade (default zone)", False,
+        f"masquerade disabled on the real default zone ('{zone}' -- not necessarily 'public')",
+        fix=f"sudo firewall-cmd --zone={zone} --add-masquerade --permanent && sudo firewall-cmd --reload",
+    )
+
+
+def check_docker_conflict() -> Check:
+    """Docker's own iptables/nftables manipulation silently broke Incus's
+    bridge networking in this exact project once, even with otherwise-
+    correct firewalld config -- the actual final blocker in the original
+    saga. This can only check what's visible WITHOUT root: whether Docker
+    is installed, and whether its daemon is active right now. A real
+    leftover-ruleset check would need to read the nftables/iptables
+    ruleset directly, which requires privileges wz doesn't have and
+    shouldn't try to acquire just to look. Docker merely being installed
+    but inactive isn't flagged as a failure -- the saga's own lesson was
+    that stopping it is necessary but not always sufficient (a reboot
+    cleared the stale state), which is a caveat worth surfacing, not
+    something this check can fail on without false-alarming the common
+    case where it's already been properly disabled."""
+    if not shutil.which("docker"):
+        return Check("Docker conflict", True, "Docker not installed")
+    rc, out = _run(["systemctl", "is-active", "docker"])
+    if rc == 0 and out.strip() == "active":
+        return Check(
+            "Docker conflict", False,
+            "Docker is running — confirmed in this project to silently break Incus's bridge "
+            "networking even with otherwise-correct firewalld config",
+            fix="sudo systemctl disable --now docker docker.socket   # reboot too if networking is already broken",
+        )
+    return Check(
+        "Docker conflict", True,
+        "Docker installed but not running (can't fully rule out leftover iptables state without "
+        "root -- if networking ever breaks after Docker runs again, try a reboot, not just stopping it)",
+    )
+
+
 def check_ip_forwarding() -> Check:
     """Without this, the host never routes packets between incusbr0 and the
     internet-facing interface at all -- environments launch fine but have no
@@ -266,6 +320,8 @@ ALL_CHECKS = [
     check_firewalld_bridge,
     check_ip_forwarding,
     check_firewalld_policy,
+    check_masquerade_default_zone,
+    check_docker_conflict,
     check_hostname_resolution,
     check_dns_persistence,
 ]
