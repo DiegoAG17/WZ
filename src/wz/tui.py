@@ -23,6 +23,7 @@ from wz.provision import (
     check_wazuh_services,
     container_exists,
     container_state,
+    days_since_last_used,
     get_container_memory_gb,
     get_ip,
     list_snapshots,
@@ -637,6 +638,9 @@ class ActivityFeed(RichLog):
         self._shown = len(log)
 
 
+STALE_THRESHOLD_DAYS = 7
+
+
 class ServicesPanel(ClickableLines):
     """Per-environment Wazuh service health -- indexer/manager/dashboard,
     not just whether the container itself is running. This is real,
@@ -649,7 +653,13 @@ class ServicesPanel(ClickableLines):
     (DaemonStatusScreen) -- the indexer/dashboard dots above stay as the
     whole picture for those (single-process services, nothing to drill
     into), it's specifically the manager that has internal daemons worth
-    seeing individually."""
+    seeing individually.
+
+    Also doubles as a stale-resource hint panel (environments/agents
+    stopped for a week or more) -- this panel otherwise goes nearly empty
+    once there's only one or two running environments, so it earns the
+    rest of its space with something actually useful instead of staying
+    half-blank."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -660,23 +670,42 @@ class ServicesPanel(ClickableLines):
         self.refresh_services()
 
     def refresh_services(self) -> None:
-        specs = list_existing_specs()
-        running = [p.stem for p in specs if container_exists(p.stem) and container_state(p.stem) == "RUNNING"]
-        if not running:
-            self.update_lines([("[dim](no environments running)[/dim]", None)])
-            return
-
         def dot(ok: bool) -> str:
             return "[#00ff41]●[/#00ff41]" if ok else "[red]●[/red]"
 
         lines: list[tuple[str, Callable[[], None] | None]] = []
-        for name in running:
-            health = check_wazuh_services(name)
-            text = (
-                f"[bold]{name}[/bold]   indexer {dot(health['indexer'])}   "
-                f"manager {dot(health['manager'])}   dashboard {dot(health['dashboard'])}"
-            )
-            lines.append((text, lambda n=name: self.app.push_screen(DaemonStatusScreen(n))))
+        running = [p.stem for p in list_existing_specs() if container_exists(p.stem) and container_state(p.stem) == "RUNNING"]
+        if running:
+            for name in running:
+                health = check_wazuh_services(name)
+                text = (
+                    f"[bold]{name}[/bold]   indexer {dot(health['indexer'])}   "
+                    f"manager {dot(health['manager'])}   dashboard {dot(health['dashboard'])}"
+                )
+                lines.append((text, lambda n=name: self.app.push_screen(DaemonStatusScreen(n))))
+        else:
+            lines.append(("[dim](no environments running)[/dim]", None))
+
+        stale = []
+        for path, screen_cls in [(p, EnvironmentDetailScreen) for p in list_existing_specs()] + [
+            (p, AgentDetailScreen) for p in list_existing_agent_specs()
+        ]:
+            name = path.stem
+            if not container_exists(name) or container_state(name) == "RUNNING":
+                continue
+            age = days_since_last_used(name)
+            if age is not None and age >= STALE_THRESHOLD_DAYS:
+                stale.append((name, age, path, screen_cls))
+
+        if stale:
+            lines.append(("", None))
+            lines.append(("[yellow]stale — stopped a while, maybe destroy?[/yellow]", None))
+            for name, age, path, screen_cls in sorted(stale, key=lambda s: -s[1]):
+                lines.append((
+                    f"  {name}  [dim](stopped {age:.0f}d)[/dim]",
+                    lambda p=path, c=screen_cls: self.app.push_screen(c(p)),
+                ))
+
         self.update_lines(lines)
 
 

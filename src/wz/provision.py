@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from rich.console import Console
@@ -356,6 +357,24 @@ def container_state(name: str) -> str:
     if rc == 0 and state:
         return state.upper()
     return "UNKNOWN"
+
+
+def days_since_last_used(name: str) -> float | None:
+    """Days since the instance was last started/stopped (Incus's own
+    last_used_at) -- None if it doesn't exist. Used only for the
+    stale-resource hint, so day-level precision is plenty; no reason to
+    round-trip through container_state/container_exists separately when
+    this one JSON call already tells us whether the instance exists."""
+    rc, out = host_run(["incus", "list", _exact_name_filter(name), "--format=json"])
+    if rc != 0 or not out.strip():
+        return None
+    try:
+        items = json.loads(out)
+        last_used = items[0]["last_used_at"]
+    except (json.JSONDecodeError, KeyError, IndexError):
+        return None
+    last_used_dt = datetime.fromisoformat(last_used.replace("Z", "+00:00"))
+    return (datetime.now(timezone.utc) - last_used_dt).total_seconds() / 86400
 
 
 def start_container(name: str) -> tuple[bool, str]:
