@@ -720,29 +720,35 @@ def check_wazuh_services(name: str) -> dict[str, bool]:
     return {k: (lines_out[i].strip() == "active" if i < len(lines_out) else False) for i, k in enumerate(keys)}
 
 
-# Daemons that stay off by design in a single-node AIO lab (clustering,
-# agentless devices, mail/syslog/third-party-integration alerting) -- not
-# running is the correct state for these, not a failure to surface as red.
-OPTIONAL_MANAGER_DAEMONS = {
-    "wazuh-clusterd", "wazuh-agentlessd", "wazuh-maild", "wazuh-integratord", "wazuh-csyslogd",
-}
-
-
-def manager_daemon_status(name: str) -> list[tuple[str, bool, bool]]:
+def manager_daemon_status(name: str) -> list[tuple[str, bool]]:
     """Per-daemon breakdown for a manager container, straight from
     wazuh-control's own status output (not hardcoded -- different Wazuh
     versions ship a different daemon set, confirmed directly: 4.14.10's
     output here has no wazuh-reportd, even though the Wazuh dashboard's own
-    UI shows one). Returns (daemon_name, is_running, is_optional) triples in
-    wazuh-control's own order."""
+    UI shows one). Returns (daemon_name, is_running) pairs in wazuh-control's
+    own order."""
     _, out = host_run(["incus", "exec", name, "--", "/var/ossec/bin/wazuh-control", "status"])
     daemons = []
     for line in out.strip().splitlines():
         m = re.match(r"(wazuh-\S+)\s+(is running|not running)", line.strip())
         if m:
             daemon, state = m.groups()
-            daemons.append((daemon, state == "is running", daemon in OPTIONAL_MANAGER_DAEMONS))
+            daemons.append((daemon, state == "is running"))
     return daemons
+
+
+def restart_wazuh_service(name: str, service: str) -> tuple[bool, str]:
+    """Restarts one of 'manager'/'indexer'/'dashboard', or all three at
+    once ('all'). A plain 'systemctl restart' -- no stop/start sequencing
+    needed, systemd handles that for a single unit."""
+    units = ["wazuh-indexer", "wazuh-manager", "wazuh-dashboard"] if service == "all" else [f"wazuh-{service}"]
+    rc, out = host_run(["incus", "exec", name, "--", "systemctl", "restart", *units])
+    return rc == 0, out
+
+
+def restart_agent_service(name: str) -> tuple[bool, str]:
+    rc, out = host_run(["incus", "exec", name, "--", "systemctl", "restart", "wazuh-agent"])
+    return rc == 0, out
 
 
 def tail_provision_log(name: str, lines: int = 20) -> str:

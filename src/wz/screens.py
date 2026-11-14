@@ -68,6 +68,8 @@ from wz.provision import (
     prepare_golden_image,
     provisioning_status,
     read_provision_log,
+    restart_agent_service,
+    restart_wazuh_service,
     restore_snapshot,
     retry_provisioning,
     show_password_in_new_terminal,
@@ -157,6 +159,42 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(event.button.id == "confirm")
 
 
+class RestartChoiceScreen(ModalScreen[str | None]):
+    """Which Wazuh service(s) to restart on a manager -- dismisses with
+    'manager'/'indexer'/'dashboard'/'all', or None on cancel."""
+
+    CSS = """
+    RestartChoiceScreen {
+        align: center middle;
+    }
+    #restart_box {
+        width: 60;
+        height: auto;
+        border: round $warning;
+        padding: 1 2;
+        background: $surface;
+    }
+    #restart_buttons {
+        height: auto;
+        align: right middle;
+        margin-top: 1;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="restart_box"):
+            yield Static("Restart which service?")
+            with Horizontal(id="restart_buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Manager", id="manager")
+                yield Button("Indexer", id="indexer")
+                yield Button("Dashboard", id="dashboard")
+                yield Button("All", id="all", variant="warning")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.dismiss(None if event.button.id == "cancel" else event.button.id)
+
+
 def start_shell(screen: Screen, name: str) -> None:
     """Shared entry point for 'connect to a shell' from anywhere in the app:
     always opens a new terminal tab (Diego found the in-app terminal not
@@ -168,10 +206,7 @@ def start_shell(screen: Screen, name: str) -> None:
 class DaemonStatusScreen(Screen):
     """Per-daemon breakdown for one manager -- the drill-down behind
     clicking an environment on the dashboard's services panel, which only
-    ever showed the indexer/manager/dashboard tri-state. Optional daemons
-    (clustering, agentless, mail/syslog alerting -- all off by design in a
-    single-node AIO lab) are dimmed instead of shown red, so an empty lab
-    doesn't look broken."""
+    ever showed the indexer/manager/dashboard tri-state."""
 
     BINDINGS = [("escape", "app.pop_screen", "Back")]
 
@@ -203,13 +238,8 @@ class DaemonStatusScreen(Screen):
             return
 
         chips = []
-        for name, running, optional in daemons:
-            if running:
-                dot = "[#00ff41]●[/#00ff41]"
-            elif optional:
-                dot = "[dim]●[/dim]"
-            else:
-                dot = "[red]●[/red]"
+        for name, running in daemons:
+            dot = "[#00ff41]●[/#00ff41]" if running else "[red]●[/red]"
             chips.append(f"{dot} {name}")
         grid.update("    ".join(chips))
 
@@ -1216,7 +1246,7 @@ class EnvironmentDetailScreen(Screen):
 
     CSS = """
     #detail_actions {
-        height: 8;
+        height: 9;
     }
     #detail_spinner {
         height: 1;
@@ -1263,6 +1293,7 @@ class EnvironmentDetailScreen(Screen):
             if provisioning_status(self.env_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
             self._actions.append(("Shell in", "shell"))
+            self._actions.append(("Restart service(s)", "restart"))
             self._actions.append(("Stop", "stop"))
             self._actions.append(("Destroy", "destroy"))
         elif exists:
@@ -1314,6 +1345,26 @@ class EnvironmentDetailScreen(Screen):
 
         elif action == "shell":
             start_shell(self, self.env_name)
+
+        elif action == "restart":
+            def do_restart(service: str | None) -> None:
+                if service is None:
+                    return
+
+                def apply_restart(result) -> None:
+                    ok, out = result
+                    status.update(f"[green]Restarted {service}.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                    self.app.log_activity(
+                        f"Restarted {service} on '{self.env_name}'" if ok
+                        else f"Failed to restart {service} on '{self.env_name}'"
+                    )
+
+                run_in_background(
+                    self, status, spinner, lambda: restart_wazuh_service(self.env_name, service),
+                    apply_restart, f"Restarting {service}...", disable=(opts,),
+                )
+
+            self.app.push_screen(RestartChoiceScreen(), do_restart)
 
         elif action == "retry":
             self.app.log_activity(f"Retrying install on '{self.env_name}'")
@@ -1663,7 +1714,7 @@ class AgentDetailScreen(Screen):
 
     CSS = """
     #agent_actions {
-        height: 8;
+        height: 9;
     }
     #agent_detail_spinner {
         height: 1;
@@ -1706,6 +1757,7 @@ class AgentDetailScreen(Screen):
             if agent_provisioning_status(self.agent_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
             self._actions.append(("Shell in", "shell"))
+            self._actions.append(("Restart", "restart"))
             self._actions.append(("Stop", "stop"))
             self._actions.append(("Destroy", "destroy"))
         elif exists:
@@ -1748,6 +1800,19 @@ class AgentDetailScreen(Screen):
 
         elif action == "shell":
             start_shell(self, self.agent_name)
+
+        elif action == "restart":
+            def apply_restart(result) -> None:
+                ok, out = result
+                status.update("[green]Restarted.[/green]" if ok else f"[red]Failed:[/red] {out}")
+                self.app.log_activity(
+                    f"Restarted agent '{self.agent_name}'" if ok else f"Failed to restart agent '{self.agent_name}'"
+                )
+
+            run_in_background(
+                self, status, spinner, lambda: restart_agent_service(self.agent_name),
+                apply_restart, "Restarting...", disable=(opts,),
+            )
 
         elif action == "retry" or action == "provision":
             def blocking_check_and_retry():
