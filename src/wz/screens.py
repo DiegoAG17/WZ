@@ -1408,6 +1408,8 @@ class EnvironmentDetailScreen(Screen):
         primary_note = "  [yellow]★ primary[/yellow]" if is_primary else ""
         self.query_one("#detail_title", Static).update(f"[bold]{self.env_name}[/bold]{primary_note}  ({state.lower()})")
 
+        toggle_primary_action = ("Unset as primary" if is_primary else "Set as primary", "toggle_primary")
+
         self._actions: list[tuple[str, str]] = []
         if exists and state == "RUNNING":
             self._actions.append(("Check install status", "status"))
@@ -1417,17 +1419,18 @@ class EnvironmentDetailScreen(Screen):
             if provisioning_status(self.env_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
             self._actions.append(("Shell in", "shell"))
+            self._actions.append(toggle_primary_action)
             self._actions.append(("Restart service(s)", "restart"))
             self._actions.append(("Stop", "stop"))
             self._actions.append(("Destroy", "destroy"))
         elif exists:
             self._actions.append(("Start", "start"))
+            self._actions.append(toggle_primary_action)
             self._actions.append(("Destroy", "destroy"))
         else:
             self._actions.append(("Provision now (install Wazuh)", "provision"))
+            self._actions.append(toggle_primary_action)
             self._actions.append(("Delete spec", "delete_spec"))
-
-        self._actions.append(("Unset as primary" if is_primary else "Set as primary", "toggle_primary"))
 
         opts = self.query_one("#detail_actions", OptionList)
         opts.clear_options()
