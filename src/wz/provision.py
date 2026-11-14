@@ -46,14 +46,39 @@ SERVER_MEMORY_TIERS: list[tuple[str, str]] = [
 ]
 SERVER_MEMORY_DEFAULT = "6GiB"
 
-# Agents don't run anything memory-hungry (no JVM/indexer) -- these tiers are
-# mostly about letting Diego bound a lab agent's footprint on request, not
-# fixing an actual problem the way the server tiers above do.
+# Agents don't run anything memory-hungry on apt-based distros (no JVM/
+# indexer) -- these tiers are mostly about letting Diego bound a lab
+# agent's footprint on request, not fixing an actual problem.
+#
+# RPM-based (dnf/zypper) installs are a different story, confirmed directly
+# via real OOM kills: a real AlmaLinux 9 agent install got SIGKILLed by the
+# kernel at BOTH 256MiB and 512MiB (journalctl -k: 'Memory cgroup out of
+# memory: Killed process ... (dnf) ... anon-rss:229892kB' -- dnf's
+# dependency/metadata resolution alone needs more headroom than apt ever
+# does). 768MiB was the lightest value that actually completed in testing,
+# 1GiB completed with real margin -- same "lightest that works" / "one step
+# up for comfort" methodology already used for SERVER_MEMORY_TIERS above.
+# Not separately verified for zypper, but applied the same elevated tiers
+# there as a precaution rather than assuming apt-level footprint is safe.
 AGENT_MEMORY_TIERS: list[tuple[str, str]] = [
     ("Minimum", "256MiB"),
     ("Recommended", "512MiB"),
 ]
 AGENT_MEMORY_DEFAULT = "512MiB"
+
+AGENT_MEMORY_TIERS_RPM: list[tuple[str, str]] = [
+    ("Minimum", "768MiB"),
+    ("Recommended", "1GiB"),
+]
+AGENT_MEMORY_DEFAULT_RPM = "1GiB"
+
+
+def agent_memory_tiers(pkg_family: str) -> list[tuple[str, str]]:
+    return AGENT_MEMORY_TIERS if pkg_family == "apt" else AGENT_MEMORY_TIERS_RPM
+
+
+def agent_memory_default(pkg_family: str) -> str:
+    return AGENT_MEMORY_DEFAULT if pkg_family == "apt" else AGENT_MEMORY_DEFAULT_RPM
 
 # The Wazuh *indexer's* officially-supported OS list is narrower than, and
 # changes between, major versions -- checked directly against the docs

@@ -15,8 +15,8 @@ from rich.prompt import IntPrompt, Prompt
 
 from wz.provision import (
     AGENT_MEMORY_DEFAULT,
-    AGENT_MEMORY_TIERS,
     OS_DISTROS,
+    agent_memory_tiers,
     container_exists,
     container_state,
     get_ip,
@@ -574,10 +574,11 @@ def create_agent_wizard(console: Console) -> Path | None:
     else:
         version = manager_version
 
+    memory_tiers = agent_memory_tiers(pkg_family)
     console.print("\n[bold]RAM for this agent?[/bold]")
-    for i, (label, limit) in enumerate(AGENT_MEMORY_TIERS, start=1):
+    for i, (label, limit) in enumerate(memory_tiers, start=1):
         console.print(f"  [bold cyan]{i}[/bold cyan]) {label} ({limit})")
-    custom_idx = len(AGENT_MEMORY_TIERS) + 1
+    custom_idx = len(memory_tiers) + 1
     console.print(f"  [bold cyan]{custom_idx}[/bold cyan]) Custom")
     mem_choice = IntPrompt.ask("Select", choices=[str(i) for i in range(1, custom_idx + 1)], show_choices=False)
     if mem_choice == custom_idx:
@@ -588,7 +589,7 @@ def create_agent_wizard(console: Console) -> Path | None:
                 break
             console.print(f"[red]'{raw}' isn't a positive number.[/red]")
     else:
-        memory_limit = AGENT_MEMORY_TIERS[mem_choice - 1][1]
+        memory_limit = memory_tiers[mem_choice - 1][1]
 
     raw_groups = Prompt.ask(
         "\n[bold]Group(s) to enroll into[/bold] (comma-separated, created automatically if they "

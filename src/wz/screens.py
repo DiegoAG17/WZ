@@ -48,8 +48,8 @@ from wz.environments import (
 )
 from wz.healthcheck import ALL_CHECKS
 from wz.provision import (
-    AGENT_MEMORY_TIERS,
     SERVER_MEMORY_TIERS,
+    agent_memory_tiers,
     container_exists,
     container_state,
     create_snapshot,
@@ -1425,8 +1425,9 @@ class AddAgentScreen(Screen):
             )
 
             yield Static("[bold]RAM for this agent[/bold]", id="agent_memory_label")
+            self._current_memory_tiers = agent_memory_tiers(AGENT_DISTROS[0][2])
             with RadioSet(id="agent_memory_choice"):
-                for label, limit in AGENT_MEMORY_TIERS:
+                for label, limit in self._current_memory_tiers:
                     yield RadioButton(f"{label} ({limit})", value=True)
                 yield RadioButton("Custom")
             yield Input(placeholder="custom RAM, in MiB (e.g. 768)", id="agent_memory_custom", classes="hidden")
@@ -1439,16 +1440,50 @@ class AddAgentScreen(Screen):
     def on_mount(self) -> None:
         if self._environments:
             self.query_one("#agent_submit_spinner", LoadingIndicator).display = False
+            # distro_choice's initial pressed button may not be index 0 (every
+            # RadioButton is constructed with value=True -- the last one to
+            # settle during mount wins, a pre-existing RadioSet quirk this
+            # doesn't try to fix) -- re-sync the RAM tiers to whatever
+            # actually ended up selected, rather than assuming AGENT_DISTROS[0].
+            distro_set = self.query_one("#distro_choice", RadioSet)
+            if distro_set.pressed_index is not None:
+                self.call_after_refresh(self._refresh_agent_memory_choices, AGENT_DISTROS[distro_set.pressed_index][2])
 
-    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+    async def _refresh_agent_memory_choices(self, pkg_family: str) -> None:
+        """Rebuilds #agent_memory_choice for this distro's package family --
+        RPM-based (dnf/zypper) agent installs need meaningfully more RAM
+        than apt-based ones (confirmed directly via real OOM kills: dnf's
+        own dependency/metadata resolution alone got SIGKILLed by the kernel
+        at both 256MiB and 512MiB on a real AlmaLinux 9 install). Replaces
+        the whole RadioSet widget rather than swapping its children in
+        place -- the established fix from CreateEnvironmentScreen's
+        _refresh_os_choices for the same RadioSet internal-state bug
+        (swapping children in place leaves _pressed_button pointing at an
+        orphaned widget, which crashes the next time .pressed_index is read)."""
+        self._current_memory_tiers = agent_memory_tiers(pkg_family)
+        old_set = self.query_one("#agent_memory_choice", RadioSet)
+        parent = old_set.parent
+        index = parent.children.index(old_set)
+        await old_set.remove()
+        new_set = RadioSet(
+            *(RadioButton(f"{label} ({limit})", value=(i == 0)) for i, (label, limit) in enumerate(self._current_memory_tiers)),
+            RadioButton("Custom"),
+            id="agent_memory_choice",
+        )
+        await parent.mount(new_set, before=index)
+        self.query_one("#agent_memory_custom", Input).display = False
+
+    async def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         if event.radio_set.id == "version_mode":
             show_custom = event.index == 1
             self.query_one("#version_custom_label", Static).display = show_custom
             self.query_one("#version_custom_choice", RadioSet).display = show_custom
             if show_custom:
                 self.query_one("#version_custom_label", Static).update("[bold]Pick a version[/bold]")
+        elif event.radio_set.id == "distro_choice":
+            await self._refresh_agent_memory_choices(AGENT_DISTROS[event.index][2])
         elif event.radio_set.id == "agent_memory_choice":
-            self.query_one("#agent_memory_custom", Input).display = event.index == len(AGENT_MEMORY_TIERS)
+            self.query_one("#agent_memory_custom", Input).display = event.index == len(self._current_memory_tiers)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "agent_submit":
@@ -1500,14 +1535,14 @@ class AddAgentScreen(Screen):
         if memory_set.pressed_index is None:
             status.update("[red]Pick a RAM tier.[/red]")
             return
-        if memory_set.pressed_index == len(AGENT_MEMORY_TIERS):
+        if memory_set.pressed_index == len(self._current_memory_tiers):
             raw_mem = self.query_one("#agent_memory_custom", Input).value
             memory_limit = parse_custom_memory(raw_mem, "MiB")
             if not memory_limit:
                 status.update(f"[red]'{raw_mem}' isn't a positive number of MiB.[/red]")
                 return
         else:
-            memory_limit = AGENT_MEMORY_TIERS[memory_set.pressed_index][1]
+            memory_limit = self._current_memory_tiers[memory_set.pressed_index][1]
 
         raw_groups = self.query_one("#agent_groups_input", Input).value.strip()
         groups = None
