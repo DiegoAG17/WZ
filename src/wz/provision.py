@@ -172,11 +172,43 @@ OS_DISTROS: list[tuple[str, str, str]] = [
 # already be present before wazuh-install.sh -of ever runs. Harmless to
 # always install them even on a non-offline install, so this isn't
 # conditional on whether a golden image is in use. The dnf/zypper lists are
-# the equivalent union from the _yum_dependencies arrays, but -of has only
-# been verified end-to-end against apt -- the offline check looks for the
-# literal package name "gnupg", which on RPM-based distros is usually
-# "gnupg2" instead, so offline installs on Rocky/Alma/CentOS/openSUSE may
-# need another round once actually tried.
+# the equivalent union from the _yum_dependencies arrays.
+#
+# Confirmed directly (full offline-install sweep across every OS_DISTROS
+# entry): Rocky/Alma/CentOS Stream all installed fine via -of with gnupg2 as
+# named here -- the "RPM ships it as gnupg2" worry never actually broke
+# anything. Real, distro-specific problems did turn up instead:
+#
+# - Amazon Linux 2023 ships "minimal" variants of curl and gnupg2 by default
+#   (curl-minimal, gnupg2-minimal) that hard-conflict with the full package
+#   this line explicitly asks for -- plain 'dnf install' refuses the whole
+#   transaction. 'dnf swap' (narrow substitution: replace exactly this
+#   package with exactly that one) resolves it; '--allowerasing' on the
+#   main install line was tried first and also resolves the direct
+#   conflict, but leaves dnf free to decide what ELSE to remove to make the
+#   transaction work -- confirmed directly it is not a safe substitute,
+#   see below. '|| true' makes the swap a no-op on Rocky/Alma/CentOS,
+#   which don't ship -minimal variants at all and would otherwise fail the
+#   swap with "package not installed".
+# - Amazon Linux 2023's minimal container image also doesn't ship `find`
+#   at all by default (confirmed directly: 'findutils' isn't installed,
+#   'find' isn't on PATH) -- wazuh-install.sh's own builder.sh uses it
+#   internally and fails outright without it ("find: command not found",
+#   cascading into "main: command not found" further down the same
+#   script). This is what the --allowerasing attempt's failure actually
+#   was -- not cascade-removal, since the exact same failure reproduced
+#   again with the narrower 'swap' fix in place, proving 'find' was never
+#   present in the first place rather than removed by either approach.
+#   Explicit 'findutils' below fixes it for good on every family (already
+#   present on Rocky/Alma/CentOS/Debian-family images, so harmless there).
+# - openSUSE/zypper: wazuh-install.sh itself doesn't recognize zypper as a
+#   package manager at all ("Couldn't find YUM or APT package manager") --
+#   not something a dependency-list fix can address, since the installer
+#   never gets that far. Full ENVIRONMENT installs on openSUSE were never
+#   actually possible; it's deliberately excluded from
+#   _ENV_OS_ALLOWED_V4/V5 above for exactly this reason (agents install
+#   wazuh-agent directly via zypper, a completely different code path from
+#   wazuh-install.sh, confirmed working, and aren't affected by this).
 DEPS_INSTALL_BY_FAMILY = {
     "apt": (
         "apt-get update -q || { echo WZ_FAILED:apt-update; exit 1; }\n"
@@ -185,7 +217,9 @@ DEPS_INSTALL_BY_FAMILY = {
         "|| { echo WZ_FAILED:apt-install; exit 1; }"
     ),
     "dnf": (
-        "dnf install -y -q curl tar ca-certificates gawk procps-ng libcap gnupg2 openssl lsof "
+        "dnf swap -y curl-minimal curl >/dev/null 2>&1 || true\n"
+        "dnf swap -y gnupg2-minimal gnupg2 >/dev/null 2>&1 || true\n"
+        "dnf install -y -q curl tar ca-certificates gawk procps-ng libcap gnupg2 openssl lsof findutils "
         "|| { echo WZ_FAILED:dnf-install; exit 1; }"
     ),
     "zypper": (
