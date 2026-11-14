@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -68,6 +69,26 @@ def load_versions() -> list[tuple[str, str]]:
 def save_versions(versions: list[tuple[str, str]]) -> None:
     CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     CACHE_PATH.write_text(json.dumps([{"version": v, "note": n} for v, n in versions], indent=2))
+
+
+def refresh_versions_if_stale(max_age_hours: float = 24) -> None:
+    """Silent, best-effort refresh for the dashboard's own 'advise' panel --
+    no Console, no user-facing output, and network/parse failures are
+    swallowed rather than raised, since this runs unattended at app
+    startup and a flaky connection shouldn't be able to disrupt it. The
+    menu's own 'Check for new Wazuh versions' action (update_versions)
+    stays the explicit, feedback-giving path; this just keeps the cache
+    from silently going stale between those manual checks."""
+    if CACHE_PATH.exists():
+        age_hours = (time.time() - CACHE_PATH.stat().st_mtime) / 3600
+        if age_hours < max_age_hours:
+            return
+    try:
+        versions = fetch_latest_versions()
+    except Exception:
+        return
+    if versions:
+        save_versions(versions)
 
 
 def update_versions(console: Console) -> list[tuple[str, str]] | None:

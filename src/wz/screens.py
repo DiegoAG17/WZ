@@ -46,8 +46,10 @@ from wz.agents import (
 from wz.environments import (
     ENV_DIR,
     WAZUH_PASSWORD_SYMBOLS,
+    get_primary_environment,
     is_valid_wazuh_password,
     list_existing_specs,
+    set_primary_environment,
     usable_ip_range_hint,
 )
 from wz.healthcheck import ALL_CHECKS
@@ -1331,7 +1333,7 @@ class EnvironmentDetailScreen(Screen):
 
     CSS = """
     #detail_actions {
-        height: 10;
+        height: 11;
     }
     #detail_spinner {
         height: 1;
@@ -1368,7 +1370,9 @@ class EnvironmentDetailScreen(Screen):
     def refresh_actions(self) -> None:
         exists = container_exists(self.env_name)
         state = container_state(self.env_name) if exists else "SPEC ONLY"
-        self.query_one("#detail_title", Static).update(f"[bold]{self.env_name}[/bold]  ({state.lower()})")
+        is_primary = get_primary_environment() == self.env_name
+        primary_note = "  [yellow]★ primary[/yellow]" if is_primary else ""
+        self.query_one("#detail_title", Static).update(f"[bold]{self.env_name}[/bold]{primary_note}  ({state.lower()})")
 
         self._actions: list[tuple[str, str]] = []
         if exists and state == "RUNNING":
@@ -1388,6 +1392,8 @@ class EnvironmentDetailScreen(Screen):
         else:
             self._actions.append(("Provision now (install Wazuh)", "provision"))
             self._actions.append(("Delete spec", "delete_spec"))
+
+        self._actions.append(("Unset as primary" if is_primary else "Set as primary", "toggle_primary"))
 
         opts = self.query_one("#detail_actions", OptionList)
         opts.clear_options()
@@ -1421,6 +1427,15 @@ class EnvironmentDetailScreen(Screen):
                 status.update(f"[red]Install failed ({result.split(':', 1)[1]} step)[/red]{ip_note}")
             else:
                 status.update(f"[yellow]{result}[/yellow]{ip_note}")
+
+        elif action == "toggle_primary":
+            if get_primary_environment() == self.env_name:
+                set_primary_environment(None)
+                status.update(f"[green]'{self.env_name}' is no longer the primary environment.[/green]")
+            else:
+                set_primary_environment(self.env_name)
+                status.update(f"[green]'{self.env_name}' set as the primary environment.[/green]")
+            self.refresh_actions()
 
         elif action == "copy_password":
             password = self._resolve_password()

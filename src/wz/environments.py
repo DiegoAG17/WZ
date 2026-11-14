@@ -68,6 +68,35 @@ def list_existing_specs() -> list[Path]:
     return sorted(ENV_DIR.glob("*.yaml"))
 
 
+# Which environment the "advise" panel's Wazuh-upgrade hint should watch --
+# deliberately a loose pointer-by-name in its own small file, not a field
+# inside the environment's own spec, since "primary" is a selection *among*
+# environments (switching it shouldn't require editing two spec files to
+# unset the old one and set the new one) rather than an intrinsic property
+# of any single environment.
+PRIMARY_ENV_PATH = Path.home() / "Escritorio" / "wz" / ".cache" / "primary_environment.txt"
+
+
+def get_primary_environment() -> str | None:
+    """The name of the designated primary environment, or None if unset or
+    if it's since been destroyed (self-heals rather than pointing at a spec
+    that no longer exists)."""
+    if not PRIMARY_ENV_PATH.exists():
+        return None
+    name = PRIMARY_ENV_PATH.read_text().strip()
+    if not name or name not in {p.stem for p in list_existing_specs()}:
+        return None
+    return name
+
+
+def set_primary_environment(name: str | None) -> None:
+    if name is None:
+        PRIMARY_ENV_PATH.unlink(missing_ok=True)
+        return
+    PRIMARY_ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PRIMARY_ENV_PATH.write_text(name)
+
+
 def _pick_template(console: Console) -> dict | None:
     """Offer to reuse an existing environment's version + credentials."""
     specs = list_existing_specs()

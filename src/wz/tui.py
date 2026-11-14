@@ -17,8 +17,8 @@ from textual.theme import Theme
 from textual.widgets import Footer, Header, OptionList, RichLog, Sparkline, Static
 
 from wz.agents import list_existing_agent_specs, list_external_agents, version_tuple, wazuh_status_color
-from wz.environments import list_existing_specs
-from wz.versions import load_versions
+from wz.environments import get_primary_environment, list_existing_specs
+from wz.versions import load_versions, refresh_versions_if_stale
 from wz.provision import (
     check_container_connectivity,
     check_wazuh_services,
@@ -481,8 +481,10 @@ class EnvironmentsPanel(ClickableLines):
 
         if not specs:
             lines.append(("[dim](none yet)[/dim]", None))
+        primary_name = get_primary_environment()
         for path in specs:
             name = path.stem
+            primary_mark = " [yellow]★[/yellow]" if name == primary_name else ""
             open_detail = lambda p=path: self.app.push_screen(EnvironmentDetailScreen(p))
             try:
                 spec = yaml.safe_load(path.read_text())
@@ -504,12 +506,12 @@ class EnvironmentsPanel(ClickableLines):
                     if snap_count:
                         extras.append(f"{snap_count} snapshot{'s' if snap_count != 1 else ''}")
                     extra_text = f"  [dim]· {', '.join(extras)}[/dim]" if extras else ""
-                    lines.append((f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{note}  [dim]({os_version})[/dim]{extra_text}", open_detail))
+                    lines.append((f"[bold {color}]●[/bold {color}] [bold]{name}[/bold]{primary_mark}{note}  [dim]({os_version})[/dim]{extra_text}", open_detail))
                     lines.append((f"    [dim]{ip}[/dim]  [cyan]{mem_text}[/cyan]", open_detail))
                 else:
-                    lines.append((f"[red]●[/red] {name}  [dim]({os_version}, stopped)[/dim]", open_detail))
+                    lines.append((f"[red]●[/red] {name}{primary_mark}  [dim]({os_version}, stopped)[/dim]", open_detail))
             else:
-                lines.append((f"[dim]○ {name}  ({os_version}, spec only)[/dim]", open_detail))
+                lines.append((f"[dim]○ {name}{primary_mark}  ({os_version}, spec only)[/dim]", open_detail))
         self.update_lines(lines)
 
 
@@ -721,21 +723,30 @@ class AdvisePanel(ClickableLines):
         if cpu_temp is not None and cpu_temp >= 80:
             lines.append((f"[red]●[/red] CPU at {cpu_temp:.0f}°C — running hot", None))
 
-        # An environment running an older Wazuh version than the latest
-        # known stable -- compared against the cached version list, not a
-        # live GitHub fetch on every refresh (that's still an explicit,
-        # user-triggered action via "Check for new Wazuh versions").
-        versions = load_versions()
-        latest_stable = next((v for v, note in versions if note == "latest stable"), None)
-        if latest_stable:
-            for path in list_existing_specs():
+        # Only the designated primary environment, not every environment --
+        # Diego's own example: a second environment intentionally running a
+        # pre-release for testing shouldn't be nagged about "upgrading" to
+        # a stable release at all. Compared against the cached version list
+        # (not a live GitHub fetch here -- refresh_versions_if_stale() keeps
+        # that cache current once a day on its own, see WzApp.on_mount).
+        primary = get_primary_environment()
+        if primary is None:
+            lines.append((
+                "[dim]● set a primary environment for upgrade advice[/dim]",
+                lambda: self.app.push_screen(EnvironmentsMenuScreen()),
+            ))
+        else:
+            versions = load_versions()
+            latest_stable = next((v for v, note in versions if note == "latest stable"), None)
+            primary_path = next((p for p in list_existing_specs() if p.stem == primary), None)
+            if latest_stable and primary_path:
                 try:
-                    current = yaml.safe_load(path.read_text()).get("version")
+                    current = yaml.safe_load(primary_path.read_text()).get("version")
                 except Exception:
-                    continue
+                    current = None
                 if current and version_tuple(current) < version_tuple(latest_stable):
                     lines.append((
-                        f"[yellow]●[/yellow] {path.stem} on Wazuh {current} — {latest_stable} available",
+                        f"[yellow]●[/yellow] {primary} (primary) on Wazuh {current} — {latest_stable} available",
                         lambda: self.app.push_screen(VersionsScreen()),
                     ))
 
@@ -936,6 +947,12 @@ class WzApp(App):
             self.register_theme(theme)
         self.theme = "hacker"
         self.push_screen(DashboardScreen())
+        # Keeps the cached Wazuh version list (what the "advise" panel's
+        # upgrade hint compares against) from silently going stale between
+        # manual "Check for new Wazuh versions" visits -- a no-op if it was
+        # already refreshed within the last day. Backgrounded since it's a
+        # network call and nothing on screen needs to wait on it.
+        self.run_worker(refresh_versions_if_stale, thread=True)
 
     def log_activity(self, message: str) -> None:
         self.activity_log.append((datetime.now().strftime("%H:%M:%S"), message))
