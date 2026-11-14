@@ -653,13 +653,7 @@ class ServicesPanel(ClickableLines):
     (DaemonStatusScreen) -- the indexer/dashboard dots above stay as the
     whole picture for those (single-process services, nothing to drill
     into), it's specifically the manager that has internal daemons worth
-    seeing individually.
-
-    Also doubles as a stale-resource hint panel (environments/agents
-    stopped for a week or more) -- this panel otherwise goes nearly empty
-    once there's only one or two running environments, so it earns the
-    rest of its space with something actually useful instead of staying
-    half-blank."""
+    seeing individually."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -673,19 +667,40 @@ class ServicesPanel(ClickableLines):
         def dot(ok: bool) -> str:
             return "[#00ff41]●[/#00ff41]" if ok else "[red]●[/red]"
 
-        lines: list[tuple[str, Callable[[], None] | None]] = []
         running = [p.stem for p in list_existing_specs() if container_exists(p.stem) and container_state(p.stem) == "RUNNING"]
-        if running:
-            for name in running:
-                health = check_wazuh_services(name)
-                text = (
-                    f"[bold]{name}[/bold]   indexer {dot(health['indexer'])}   "
-                    f"manager {dot(health['manager'])}   dashboard {dot(health['dashboard'])}"
-                )
-                lines.append((text, lambda n=name: self.app.push_screen(DaemonStatusScreen(n))))
-        else:
-            lines.append(("[dim](no environments running)[/dim]", None))
+        if not running:
+            self.update_lines([("[dim](no environments running)[/dim]", None)])
+            return
 
+        lines: list[tuple[str, Callable[[], None] | None]] = []
+        for name in running:
+            health = check_wazuh_services(name)
+            text = (
+                f"[bold]{name}[/bold]   indexer {dot(health['indexer'])}   "
+                f"manager {dot(health['manager'])}   dashboard {dot(health['dashboard'])}"
+            )
+            lines.append((text, lambda n=name: self.app.push_screen(DaemonStatusScreen(n))))
+        self.update_lines(lines)
+
+
+class StalePanel(ClickableLines):
+    """Environments/agents that have been stopped and untouched for a
+    while -- its own panel, placed right under 'services' specifically
+    because that one often has little to show once only one or two
+    environments are running, so the space right below it is where an
+    at-a-glance housekeeping nudge earns its keep. Clicking a hint opens
+    that resource's own detail screen; this never deletes anything on its
+    own, it's a nudge, not an automation."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.border_title = "stale"
+
+    def on_mount(self) -> None:
+        self.set_interval(30.0, self.refresh_stale)
+        self.refresh_stale()
+
+    def refresh_stale(self) -> None:
         stale = []
         for path, screen_cls in [(p, EnvironmentDetailScreen) for p in list_existing_specs()] + [
             (p, AgentDetailScreen) for p in list_existing_agent_specs()
@@ -697,15 +712,16 @@ class ServicesPanel(ClickableLines):
             if age is not None and age >= STALE_THRESHOLD_DAYS:
                 stale.append((name, age, path, screen_cls))
 
-        if stale:
-            lines.append(("", None))
-            lines.append(("[yellow]stale — stopped a while, maybe destroy?[/yellow]", None))
-            for name, age, path, screen_cls in sorted(stale, key=lambda s: -s[1]):
-                lines.append((
-                    f"  {name}  [dim](stopped {age:.0f}d)[/dim]",
-                    lambda p=path, c=screen_cls: self.app.push_screen(c(p)),
-                ))
+        if not stale:
+            self.update_lines([("[dim](nothing stale)[/dim]", None)])
+            return
 
+        lines: list[tuple[str, Callable[[], None] | None]] = []
+        for name, age, path, screen_cls in sorted(stale, key=lambda s: -s[1]):
+            lines.append((
+                f"{name}  [dim](stopped {age:.0f}d)[/dim]",
+                lambda p=path, c=screen_cls: self.app.push_screen(c(p)),
+            ))
         self.update_lines(lines)
 
 
@@ -775,6 +791,11 @@ class DashboardScreen(Screen):
         height: auto;
     }
     #services {
+        height: auto;
+        border: round $primary;
+        padding: 0 1;
+    }
+    #stale {
         height: 1fr;
         border: round $primary;
         padding: 0 1;
@@ -806,6 +827,7 @@ class DashboardScreen(Screen):
             with Vertical(id="col_left"):
                 yield ResourcePanel(id="left")
                 yield ServicesPanel(id="services")
+                yield StalePanel(id="stale")
             with Vertical(id="col_center"):
                 with Vertical(id="center"):
                     yield Static(rendered_logo(self.app.current_theme.primary), id="logo")
