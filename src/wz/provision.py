@@ -830,6 +830,23 @@ def _launch_in_new_terminal(shell_cmd: str, title: str) -> tuple[bool, str]:
     return False, f"No supported terminal emulator found (tried: {tried})."
 
 
+def open_in_browser(name: str) -> tuple[bool, str]:
+    """Opens the environment's dashboard via its Incus DNS name
+    (<name>.incus), not its raw IP -- stays correct even if the
+    environment's IP ever changes (same reasoning already used for agent
+    enrollment). Relies on the one-time host DNS setup from healthcheck's
+    'hostname resolution' check."""
+    if not shutil.which("xdg-open"):
+        return False, "No 'xdg-open' found to launch a browser."
+    url = f"https://{name}.incus/"
+    try:
+        subprocess.Popen(["xdg-open", url], start_new_session=True,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return False, f"Failed to open browser: {e}"
+    return True, f"Opened {url}"
+
+
 def launch_shell_in_new_terminal(name: str) -> tuple[bool, str]:
     """Opens 'incus exec <name> -- bash' in a new terminal tab."""
     ok, message = _launch_in_new_terminal(f"incus exec {shlex.quote(name)} -- bash", f"wz: {name}")

@@ -65,6 +65,7 @@ from wz.provision import (
     list_golden_images,
     list_snapshots,
     manager_daemon_status,
+    open_in_browser,
     parse_custom_memory,
     prepare_golden_image,
     provisioning_status,
@@ -1268,7 +1269,7 @@ class EnvironmentDetailScreen(Screen):
 
     CSS = """
     #detail_actions {
-        height: 9;
+        height: 10;
     }
     #detail_spinner {
         height: 1;
@@ -1311,6 +1312,7 @@ class EnvironmentDetailScreen(Screen):
         if exists and state == "RUNNING":
             self._actions.append(("Check install status", "status"))
             self._actions.append(("Copy admin password", "copy_password"))
+            self._actions.append(("Open in browser", "open_browser"))
             self._actions.append(("View install log (live)", "log"))
             if provisioning_status(self.env_name).startswith("failed"):
                 self._actions.append(("Retry install", "retry"))
@@ -1361,6 +1363,22 @@ class EnvironmentDetailScreen(Screen):
             else:
                 ok, message = show_password_in_new_terminal(self.env_name, "admin", password)
                 status.update(f"[green]{message}[/green]" if ok else f"[red]{message}[/red]")
+
+        elif action == "open_browser":
+            # A remote page's login form can't be pre-filled from here --
+            # there's no way around the browser's same-origin policy without
+            # real browser automation (a heavy, fragile dependency for what
+            # this buys). Opening the password alongside it, ready to paste,
+            # is the honest version of "ready to log in" without that.
+            ok_browser, msg_browser = open_in_browser(self.env_name)
+            password = self._resolve_password()
+            if password:
+                ok_pw, msg_pw = show_password_in_new_terminal(self.env_name, "admin", password)
+            else:
+                ok_pw, msg_pw = False, "password not known yet — check install status first"
+            browser_part = f"[green]{msg_browser}[/green]" if ok_browser else f"[red]{msg_browser}[/red]"
+            pw_part = f"[green]{msg_pw}[/green]" if ok_pw else f"[yellow]{msg_pw}[/yellow]"
+            status.update(f"{browser_part}  —  {pw_part}")
 
         elif action == "log":
             self.app.push_screen(LogScreen(self.env_name), callback=lambda _: self.refresh_actions())
