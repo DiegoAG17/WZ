@@ -595,9 +595,13 @@ HELP_SECTIONS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
         "- Host RAM/disk ≥85% or CPU temperature ≥80°C warnings\n"
         "- A Wazuh upgrade notice if your **primary environment** is behind "
         "the latest cached stable version\n"
+        "- A notice if a newer `wz` version itself is available on "
+        "[github.com/DiegoAG17/WZ](https://github.com/DiegoAG17/WZ) — "
+        "clicking it opens the repo's releases page\n"
         "- Stopped environments nobody has touched in 7+ days, as a cleanup "
         "hint\n\n"
-        "Every line is clickable straight through to the relevant screen.",
+        "Every line is clickable straight through to the relevant screen "
+        "(or page, for the two GitHub-backed checks).",
         [],
     ),
     (
