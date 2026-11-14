@@ -336,6 +336,64 @@ def get_container_memory_gb(name: str) -> float | None:
     return value / 1024 if m.group(2) == "M" else value
 
 
+def environment_service_memory_gb(name: str) -> dict[str, float] | None:
+    """Per-service RAM inside one AIO container -- indexer/manager/dashboard
+    are separate OS processes sharing the same container (not separate
+    containers), so this is the only way to see which of the three is
+    actually using the RAM instead of the one combined number
+    get_container_memory_gb() already gives. Grouped by each process's own
+    binary path, confirmed directly against a real running environment:
+    the single java process under /usr/share/wazuh-indexer, the single
+    node process under /usr/share/wazuh-dashboard, and everything else
+    under /var/ossec plus filebeat (ships logs to the indexer, part of the
+    manager's own footprint) summed as 'manager'."""
+    rc, out = host_run(["incus", "exec", name, "--", "ps", "-eo", "rss,args", "--no-headers"])
+    if rc != 0:
+        return None
+    totals = {"indexer": 0.0, "dashboard": 0.0, "manager": 0.0}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        rss_kb_str, cmd = parts
+        try:
+            rss_kb = float(rss_kb_str)
+        except ValueError:
+            continue
+        if "/wazuh-indexer/" in cmd:
+            totals["indexer"] += rss_kb
+        elif "/wazuh-dashboard/" in cmd:
+            totals["dashboard"] += rss_kb
+        elif "/var/ossec/" in cmd or "/filebeat" in cmd:
+            totals["manager"] += rss_kb
+    return {k: v / 1024 / 1024 for k, v in totals.items()}
+
+
+def get_environment_disk_gb(name: str) -> float | None:
+    """The environment's real disk footprint, read from inside the
+    container via 'du' -- Incus itself has no per-container usage figure
+    on a shared btrfs pool without quotas enabled (confirmed directly:
+    'incus info' never reports it, and 'df' from inside the container just
+    shows the whole host pool's size, not this container's own). Not meant
+    to be polled on every refresh -- du over a real AIO install's full
+    rootfs takes a couple of real seconds (confirmed directly), too slow
+    for a 5s loop.
+
+    Deliberately ignores the exit code: 'du' exits non-zero whenever it
+    can't stat even one transient file (confirmed directly -- scanning a
+    live container's /proc always hits a few, e.g. a /proc/<pid>/fd entry
+    that disappeared mid-scan), even though its actual summary line is
+    still correct. The real total lands on stdout first, the "cannot
+    access" noise on stderr after it (host_run concatenates stdout+stderr
+    in that order), so the first line is reliably the real figure
+    regardless of the misleading exit status."""
+    _, out = host_run(["incus", "exec", name, "--", "du", "-sm", "/"], timeout=15)
+    m = re.match(r"(\d+)", out.strip())
+    if not m:
+        return None
+    return int(m.group(1)) / 1024
+
+
 def _exact_name_filter(name: str) -> str:
     """'incus list <name>' matches any instance whose name CONTAINS <name> as
     a substring, not just an exact match -- confirmed directly: 'incus list

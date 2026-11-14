@@ -61,8 +61,10 @@ from wz.provision import (
     create_snapshot,
     delete_golden_image,
     delete_snapshot,
+    environment_service_memory_gb,
     extract_installer_password,
     get_bridge_network,
+    get_environment_disk_gb,
     get_ip,
     golden_build_container_name,
     golden_image_exists,
@@ -246,18 +248,50 @@ class DaemonStatusScreen(Screen):
         yield Header(icon="")
         yield Static(f"[bold]Daemons: {self.env_name}[/bold]")
         yield Static(id="daemon_grid")
+        yield Static(id="resource_section")
         yield Footer()
 
     def on_mount(self) -> None:
+        self._disk_gb: float | None = None
         self.set_interval(5.0, self.refresh_daemons)
+        self.set_interval(5.0, self.refresh_ram)
         # The widget has no real size yet at this point (layout hasn't run),
         # so an immediate call here would wrap against a fallback width
         # instead of the real one (confirmed directly) -- call_after_refresh
         # waits until the first layout pass has actually sized it.
         self.call_after_refresh(self.refresh_daemons)
+        self.call_after_refresh(self.refresh_ram)
+        # 'du' over a real AIO install's full rootfs takes a couple of real
+        # seconds (confirmed directly) -- too slow to run on the main thread
+        # without visibly freezing the screen, so this one goes through a
+        # worker, unlike the cheap ps-based RAM check above.
+        self.run_worker(self._fetch_disk, thread=True)
 
     def on_resize(self) -> None:
         self.refresh_daemons()
+
+    def _fetch_disk(self) -> None:
+        disk_gb = get_environment_disk_gb(self.env_name)
+        self.app.call_from_thread(self._apply_disk, disk_gb)
+
+    def _apply_disk(self, disk_gb: float | None) -> None:
+        self._disk_gb = disk_gb
+        self.refresh_ram()
+
+    def refresh_ram(self) -> None:
+        mem = environment_service_memory_gb(self.env_name)
+        section = self.query_one("#resource_section", Static)
+        if mem is None:
+            section.update("")
+            return
+        disk_text = f"{self._disk_gb:.1f} GB (shared)" if self._disk_gb is not None else "[dim]measuring...[/dim]"
+        section.update(
+            f"[bold]Resources (AIO)[/bold]\n"
+            f"  indexer    [cyan]{mem['indexer']:.2f} GB[/cyan] RAM\n"
+            f"  manager    [cyan]{mem['manager']:.2f} GB[/cyan] RAM\n"
+            f"  dashboard  [cyan]{mem['dashboard']:.2f} GB[/cyan] RAM\n"
+            f"  disk       [cyan]{disk_text}[/cyan]"
+        )
 
     def refresh_daemons(self) -> None:
         daemons = manager_daemon_status(self.env_name)
