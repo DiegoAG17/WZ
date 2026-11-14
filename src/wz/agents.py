@@ -65,6 +65,7 @@ apt-get update -q || { echo WZ_FAILED:apt-update2; exit 1; }
 echo "== installing wazuh-agent __TAG__ =="
 WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__DEBIAN_FRONTEND=noninteractive apt-get install -y -q wazuh-agent=__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
+__GROUP_CONFIG__
 echo "== starting the agent =="
 systemctl daemon-reload
 systemctl enable wazuh-agent || { echo WZ_FAILED:enable; exit 1; }
@@ -92,6 +93,7 @@ EOF
 echo "== installing wazuh-agent __TAG__ =="
 WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__dnf install -y wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
+__GROUP_CONFIG__
 echo "== starting the agent =="
 systemctl daemon-reload
 systemctl enable wazuh-agent || { echo WZ_FAILED:enable; exit 1; }
@@ -119,6 +121,7 @@ EOF
 echo "== installing wazuh-agent __TAG__ =="
 WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__zypper --non-interactive --gpg-auto-import-keys install wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
+__GROUP_CONFIG__
 echo "== starting the agent =="
 systemctl daemon-reload
 systemctl enable wazuh-agent || { echo WZ_FAILED:enable; exit 1; }
@@ -235,26 +238,28 @@ def fetch_registration_password(manager_name: str) -> str | None:
     return None
 
 
-def _deregister_agent_via_api(manager_name: str, agent_name: str) -> tuple[bool, str]:
-    """Wazuh 5.x path: no CLI tools exist there (5.x moved off /var/ossec to
-    /var/wazuh-manager and dropped agent_control/manage_agents entirely), so
-    agent removal goes through the manager's own REST API on 127.0.0.1:55000.
-    The API admin password is written by the installer to
-    /etc/wazuh-manager/export/credentials.env (WAZUH_MANAGER_API_PASSWORD,
-    user 'wazuh') -- same export-file pattern as the indexer admin password.
-    The API binds localhost only, so every call runs inside the manager
-    container via incus exec; the password never leaves it either (read into
-    a shell variable in the same exec, not through Python)."""
-    auth_prefix = (
-        'PASS=$(grep "^WAZUH_MANAGER_API_PASSWORD=" /etc/wazuh-manager/export/credentials.env | cut -d= -f2-) && '
-        'TOKEN=$(curl -sk -u "wazuh:$PASS" -X POST '
-        '"https://127.0.0.1:55000/security/user/authenticate?raw=true" --max-time 10) && '
-    )
+# Wazuh 5.x dropped every legacy /var/ossec/bin/* CLI tool (agent_control,
+# manage_agents, agent_groups -- confirmed directly, none of them exist
+# there), so anything that needs manager-side state on a 5.x box goes
+# through its REST API instead. The API binds 127.0.0.1:55000 only, so
+# every call runs inside the manager container via incus exec; the admin
+# password (installer-written to /etc/wazuh-manager/export/credentials.env
+# as WAZUH_MANAGER_API_PASSWORD, user 'wazuh', same export-file pattern as
+# the indexer admin password) is read into a shell variable in that same
+# exec and never passes through Python or the host.
+_API_AUTH_PREFIX = (
+    'PASS=$(grep "^WAZUH_MANAGER_API_PASSWORD=" /etc/wazuh-manager/export/credentials.env | cut -d= -f2-) && '
+    'TOKEN=$(curl -sk -u "wazuh:$PASS" -X POST '
+    '"https://127.0.0.1:55000/security/user/authenticate?raw=true" --max-time 10) && '
+)
 
+
+def _deregister_agent_via_api(manager_name: str, agent_name: str) -> tuple[bool, str]:
+    """Wazuh 5.x path for removing an agent -- see _API_AUTH_PREFIX above."""
     quoted_name = urllib.parse.quote(agent_name)
     rc, out = host_run([
         "incus", "exec", manager_name, "--", "bash", "-c",
-        auth_prefix + 'curl -sk -H "Authorization: Bearer $TOKEN" '
+        _API_AUTH_PREFIX + 'curl -sk -H "Authorization: Bearer $TOKEN" '
         f'"https://127.0.0.1:55000/agents?name={quoted_name}&select=id" --max-time 10',
     ])
     if rc != 0:
@@ -269,7 +274,7 @@ def _deregister_agent_via_api(manager_name: str, agent_name: str) -> tuple[bool,
 
     rc, out = host_run([
         "incus", "exec", manager_name, "--", "bash", "-c",
-        auth_prefix + 'curl -sk -H "Authorization: Bearer $TOKEN" -X DELETE '
+        _API_AUTH_PREFIX + 'curl -sk -H "Authorization: Bearer $TOKEN" -X DELETE '
         f'"https://127.0.0.1:55000/agents?agents_list={agent_id}&status=all&older_than=0s" --max-time 15',
     ])
     if rc != 0:
@@ -322,19 +327,97 @@ def deregister_agent_from_manager(manager_name: str, agent_name: str) -> tuple[b
     return (rc == 0 and "removed" in out.lower()), out
 
 
+def _ensure_single_group_via_api(manager_name: str, group: str) -> tuple[bool, str]:
+    """Wazuh 5.x path for creating one group -- see _API_AUTH_PREFIX above."""
+    rc, out = host_run([
+        "incus", "exec", manager_name, "--", "bash", "-c",
+        _API_AUTH_PREFIX + 'curl -sk -H "Authorization: Bearer $TOKEN" -X POST '
+        '"https://127.0.0.1:55000/groups" -H "Content-Type: application/json" '
+        f"-d '{{\"group_id\": \"{group}\"}}' --max-time 10",
+    ])
+    if rc != 0:
+        return False, f"couldn't reach the manager's API to create group '{group}': {out}"
+    try:
+        error_code = json.loads(out).get("error")
+    except json.JSONDecodeError:
+        return False, f"unexpected API response creating group '{group}': {out[:200]}"
+    # error 0 = created; error 1711 = already exists -- confirmed directly
+    # against a real 5.x manager that both are a successful "ensure", not a
+    # real failure.
+    if error_code in (0, 1711):
+        return True, f"group '{group}' ready"
+    return False, f"the API rejected creating group '{group}': {out[:200]}"
+
+
+def ensure_agent_group_exists(manager_name: str, groups: str) -> tuple[bool, str]:
+    """Creates each of 'groups' (comma-separated) on the manager if it
+    doesn't already exist, so an agent can enroll into a brand-new group
+    without a separate manual step first. 4.x managers: 'agent_groups -a -g
+    <name> -q' (confirmed directly: exits 0 whether the group is newly
+    created or already existed, just prints a different message either
+    way). 5.x managers dropped that tool, same as
+    agent_control/manage_agents -- goes through the REST API instead, where
+    creating an already-existing group returns a distinct 'error: 1711'
+    rather than failing outright (also confirmed directly)."""
+    if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
+        return False, f"'{manager_name}' isn't running — can't create groups there"
+
+    rc, _ = host_run(["incus", "exec", manager_name, "--", "test", "-x", "/var/ossec/bin/agent_groups"])
+    use_cli = rc == 0
+
+    for group in [g.strip() for g in groups.split(",") if g.strip()]:
+        if use_cli:
+            rc, out = host_run([
+                "incus", "exec", manager_name, "--",
+                "/var/ossec/bin/agent_groups", "-a", "-g", group, "-q",
+            ])
+            if rc != 0:
+                return False, f"couldn't create group '{group}': {out}"
+        else:
+            ok, note = _ensure_single_group_via_api(manager_name, group)
+            if not ok:
+                return False, note
+    return True, "groups ready"
+
+
 def list_existing_agent_specs() -> list[Path]:
     if not AGENT_DIR.exists():
         return []
     return sorted(AGENT_DIR.glob("*.yaml"))
 
 
-def render_agent_script(pkg_family: str, version: str, manager_ip: str, registration_password: str | None = None) -> str:
+# Wazuh group names, validated before they ever reach a shell command or an
+# XML config file -- alnum/dash/underscore only. This is also exactly what
+# the manager's own tools accept; nothing lab-specific about the charset.
+GROUP_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def render_agent_script(
+    pkg_family: str, version: str, manager_ip: str,
+    registration_password: str | None = None, groups: str | None = None,
+) -> str:
     script = SCRIPT_BY_FAMILY[pkg_family]
     script = script.replace("__DISABLE_IPV6__", _DISABLE_IPV6)
     script = script.replace("__TAG__", version)
     script = script.replace("__MANAGER_IP__", manager_ip)
     password_env = f"WAZUH_REGISTRATION_PASSWORD='{registration_password}' " if registration_password else ""
     script = script.replace("__REGISTRATION_PASSWORD_ENV__", password_env)
+    if groups:
+        # <enrollment> has to live INSIDE <client>...</client>, not as a
+        # sibling -- confirmed directly: wazuh-agentd rejects it as 'Invalid
+        # element in the configuration' when placed alongside <client>
+        # instead of inside it. GNU sed's 's///' replacement text supports
+        # literal '\n' as a newline escape (a GNU extension, confirmed
+        # working directly), which is what builds the multi-line block here.
+        group_config = (
+            f'echo "== configuring enrollment group(s): {groups} =="\n'
+            f"sed -i 's#</client>#    <enrollment>\\n      <groups>{groups}</groups>\\n"
+            f"    </enrollment>\\n  </client>#' /var/ossec/etc/ossec.conf "
+            "|| { echo WZ_FAILED:group-config; exit 1; }\n"
+        )
+    else:
+        group_config = ""
+    script = script.replace("__GROUP_CONFIG__", group_config)
     return script
 
 
@@ -357,6 +440,13 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
         )
         return False
 
+    groups = spec.get("groups")
+    if groups:
+        ok, note = ensure_agent_group_exists(environment, groups)
+        if not ok:
+            console.print(f"[red]Couldn't prepare group(s) '{groups}' on '{environment}': {note}[/red]")
+            return False
+
     if not launch_container(console, image, name, memory_limit=memory_limit):
         return False
 
@@ -366,10 +456,11 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
     # the agent keeps reconnecting instead of going stale against a dead IP.
     manager_address = f"{environment}.incus"
     registration_password = fetch_registration_password(environment)
-    script = render_agent_script(pkg_family, version, manager_address, registration_password)
+    script = render_agent_script(pkg_family, version, manager_address, registration_password, groups)
+    group_note = f", group(s): {groups}" if groups else ""
     return push_and_run_script(
         console, name, script,
-        f"Installing wazuh-agent {version}, enrolling against '{environment}' ({manager_address}). "
+        f"Installing wazuh-agent {version}, enrolling against '{environment}' ({manager_address}){group_note}. "
         f"Check progress from 'Manage existing environments' → '{name}' → 'Check install status'.",
     )
 
@@ -383,9 +474,15 @@ def retry_agent_provisioning(console: Console, spec: dict) -> bool:
     if not manager_ip:
         console.print(f"[red]'{environment}' isn't running right now — can't resolve its IP.[/red]")
         return False
+    groups = spec.get("groups")
+    if groups:
+        ok, note = ensure_agent_group_exists(environment, groups)
+        if not ok:
+            console.print(f"[red]Couldn't prepare group(s) '{groups}' on '{environment}': {note}[/red]")
+            return False
     manager_address = f"{environment}.incus"
     registration_password = fetch_registration_password(environment)
-    script = render_agent_script(spec["pkg_family"], spec["version"], manager_address, registration_password)
+    script = render_agent_script(spec["pkg_family"], spec["version"], manager_address, registration_password, groups)
     console.print(f"\n[bold]Retrying install on '{name}'...[/bold]")
     return push_and_run_script(
         console, name, script, f"Re-installing wazuh-agent {spec['version']} on '{name}'.",
@@ -493,6 +590,20 @@ def create_agent_wizard(console: Console) -> Path | None:
     else:
         memory_limit = AGENT_MEMORY_TIERS[mem_choice - 1][1]
 
+    raw_groups = Prompt.ask(
+        "\n[bold]Group(s) to enroll into[/bold] (comma-separated, created automatically if they "
+        "don't exist yet; leave blank for the default group)",
+        default="",
+    ).strip()
+    groups = None
+    if raw_groups:
+        parsed = [g.strip() for g in raw_groups.split(",") if g.strip()]
+        invalid = [g for g in parsed if not GROUP_NAME_RE.match(g)]
+        if invalid:
+            console.print(f"[red]Invalid group name(s): {', '.join(invalid)} — letters, digits, '-' and '_' only.[/red]")
+            return None
+        groups = ",".join(parsed)
+
     console.print("\n[dim]Checking available agent package versions...[/dim]")
     try:
         available = fetch_available_agent_versions(pkg_family)
@@ -503,7 +614,7 @@ def create_agent_wizard(console: Console) -> Path | None:
         console.print(agent_version_unavailable_message(pkg_family, version, available))
         return None
 
-    spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version, memory_limit)
+    spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version, memory_limit, groups)
     console.print(f"\n[green]Spec saved:[/green] {spec_path}")
     spec = yaml.safe_load(spec_path.read_text())
     start_agent_provisioning(console, spec)
@@ -512,7 +623,7 @@ def create_agent_wizard(console: Console) -> Path | None:
 
 def write_agent_spec(
     name: str, distro_label: str, image: str, pkg_family: str, environment: str, version: str,
-    memory_limit: str = AGENT_MEMORY_DEFAULT,
+    memory_limit: str = AGENT_MEMORY_DEFAULT, groups: str | None = None,
 ) -> Path:
     AGENT_DIR.mkdir(parents=True, exist_ok=True)
     spec_path = AGENT_DIR / f"{name}.yaml"
@@ -524,6 +635,7 @@ def write_agent_spec(
         "environment": environment,
         "version": version,
         "memory_limit": memory_limit,
+        "groups": groups,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     spec_path.write_text(yaml.safe_dump(spec, sort_keys=False))

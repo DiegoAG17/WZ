@@ -28,6 +28,7 @@ from textual.widgets.option_list import Option
 
 from wz.agents import (
     AGENT_DISTROS,
+    GROUP_NAME_RE,
     agent_version_allowed,
     agent_version_unavailable_message,
     agent_provisioning_status,
@@ -1417,6 +1418,12 @@ class AddAgentScreen(Screen):
                 for ver, note in load_versions():
                     yield RadioButton(f"{ver}" + (f"  ({note})" if note else ""), value=True)
 
+            yield Static("[bold]Group(s) (optional)[/bold]")
+            yield Input(
+                placeholder="e.g. web-servers (created automatically if it doesn't exist)",
+                id="agent_groups_input",
+            )
+
             yield Static("[bold]RAM for this agent[/bold]", id="agent_memory_label")
             with RadioSet(id="agent_memory_choice"):
                 for label, limit in AGENT_MEMORY_TIERS:
@@ -1502,6 +1509,19 @@ class AddAgentScreen(Screen):
         else:
             memory_limit = AGENT_MEMORY_TIERS[memory_set.pressed_index][1]
 
+        raw_groups = self.query_one("#agent_groups_input", Input).value.strip()
+        groups = None
+        if raw_groups:
+            parsed_groups = [g.strip() for g in raw_groups.split(",") if g.strip()]
+            invalid = [g for g in parsed_groups if not GROUP_NAME_RE.match(g)]
+            if invalid:
+                status.update(
+                    f"[red]Invalid group name(s): {', '.join(invalid)} — letters, digits, "
+                    f"'-' and '_' only.[/red]"
+                )
+                return
+            groups = ",".join(parsed_groups)
+
         spinner = self.query_one("#agent_submit_spinner", LoadingIndicator)
         submit_btn = self.query_one("#agent_submit", Button)
 
@@ -1517,7 +1537,9 @@ class AddAgentScreen(Screen):
                 return ("check_failed", str(e))
             if version not in available:
                 return ("not_available", available)
-            spec_path = write_agent_spec(name, distro_label, image, pkg_family, environment_name, version, memory_limit)
+            spec_path = write_agent_spec(
+                name, distro_label, image, pkg_family, environment_name, version, memory_limit, groups
+            )
             spec = yaml.safe_load(spec_path.read_text())
             ok = start_agent_provisioning(_DummyConsole(status), spec)
             return ("provisioned", (spec_path, ok))
@@ -1579,8 +1601,10 @@ class AgentDetailScreen(Screen):
         state = container_state(self.agent_name) if exists else "SPEC ONLY"
         distro = self.spec.get("distro_label", "?")
         env = self.spec.get("environment", "?")
+        groups = self.spec.get("groups")
+        group_note = f"  [dim](group: {groups})[/dim]" if groups else ""
         self.query_one("#agent_title", Static).update(
-            f"[bold]{self.agent_name}[/bold]  ({state.lower()})  —  {distro} → {env}"
+            f"[bold]{self.agent_name}[/bold]  ({state.lower()})  —  {distro} → {env}{group_note}"
         )
 
         self._actions: list[tuple[str, str]] = []
