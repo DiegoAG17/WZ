@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import time
 import yaml
 from collections import deque
@@ -812,6 +813,15 @@ class WzApp(App):
     SUB_TITLE = "Wazuh lab environments on Incus"
 
     def on_mount(self) -> None:
+        # The terminal's own window title otherwise shows the full launch
+        # command (python3 .../wz) rather than anything app-like -- this is
+        # a standard OSC escape sequence, not a Textual/Rich feature, since
+        # neither exposes a window-title hook on App itself. Most shells
+        # don't restore the previous title on exit (confirmed: bash doesn't,
+        # fish does) -- harmless in practice since most default .bashrc
+        # prompts already set their own title on every new prompt anyway.
+        sys.stdout.write("\033]0;wz\007")
+        sys.stdout.flush()
         self.activity_log: list[tuple[str, str]] = []
         for theme in (HACKER_THEME, RED_OPS_THEME, BLUE_OPS_THEME):
             self.register_theme(theme)
