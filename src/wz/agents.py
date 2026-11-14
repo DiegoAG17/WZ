@@ -42,12 +42,24 @@ AGENT_DISTROS = OS_DISTROS
 # the IPv4 address the manager actually listens on. Verified end-to-end on
 # a real stuck agent: enrollment succeeded and it went Active within
 # seconds of this alone.
+# Writes directly to /proc/sys rather than shelling out to 'sysctl' --
+# confirmed directly that a real Amazon Linux 2023 base image doesn't ship
+# the procps package at all, so 'sysctl' isn't on PATH; the original
+# 'sysctl -p ... || true' swallowed that failure silently (command not
+# found, but the "|| true" hid it) and IPv6 was never actually disabled
+# there, reproducing the exact enrollment bug this block exists to prevent.
+# Also persisted via sysctl.d for anything that reboots/restarts networking
+# and re-reads it later, but the procfs write is what actually takes effect
+# immediately within this same boot, with zero dependency on any package
+# being present on the base image.
 _DISABLE_IPV6 = """echo "== disabling IPv6 (Incus's bridge is dual-stack; Wazuh's manager binds IPv4-only) =="
+echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
+echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+mkdir -p /etc/sysctl.d
 cat > /etc/sysctl.d/99-wz-disable-ipv6.conf <<'SYSCTL_EOF'
 net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
 SYSCTL_EOF
-sysctl -p /etc/sysctl.d/99-wz-disable-ipv6.conf >/dev/null || true
 """
 
 APT_SCRIPT = """#!/bin/bash
@@ -91,7 +103,12 @@ protect=1
 EOF
 
 echo "== installing wazuh-agent __TAG__ =="
-WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__dnf install -y wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
+# procps-ng (confirmed missing on a real Amazon Linux 2023 base image, where
+# its absence made the agent's own stale-PID cleanup during startup hang for
+# the full 45s systemd timeout instead of completing in ~8s) -- harmless to
+# always include even on distros that already ship it (Rocky/Alma/CentOS
+# Stream all do, confirmed directly), dnf just no-ops on an already-satisfied package.
+WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__dnf install -y procps-ng wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
 __GROUP_CONFIG__
 echo "== starting the agent =="
@@ -119,7 +136,12 @@ autorefresh=1
 EOF
 
 echo "== installing wazuh-agent __TAG__ =="
-WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__zypper --non-interactive --gpg-auto-import-keys install wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
+# zypper doesn't accept apt/dnf's 'name-version-*' wildcard-revision form at
+# all ('not found in package names') -- confirmed directly. 'name=version'
+# (without the package release suffix) is the correct zypper syntax and
+# resolves to the matching release on its own (verified: 'wazuh-agent=4.14.10'
+# correctly installed 4.14.10-1).
+WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__zypper --non-interactive --gpg-auto-import-keys install wazuh-agent=__TAG__ || { echo WZ_FAILED:install; exit 1; }
 
 __GROUP_CONFIG__
 echo "== starting the agent =="
