@@ -92,8 +92,8 @@ def agent_memory_default(pkg_family: str) -> str:
 # server) -- agents keep the full OS_DISTROS list unfiltered, since the
 # much lighter wazuh-agent package has its own, broader OS support that
 # doesn't depend on the indexer's requirements.
-_ENV_OS_ALLOWED_V4 = {"Ubuntu 22.04", "Ubuntu 24.04", "Amazon Linux 2023"}
-_ENV_OS_ALLOWED_V5 = {"Ubuntu 24.04", "Amazon Linux 2023"}
+_ENV_OS_ALLOWED_V4 = {"Ubuntu 22.04", "Ubuntu 24.04", "Amazon Linux 2023", "CentOS Stream 10"}
+_ENV_OS_ALLOWED_V5 = {"Ubuntu 24.04", "Ubuntu 26.04", "Amazon Linux 2023"}
 
 
 def supported_env_distros(version: str) -> list[tuple[str, str, str]]:
@@ -123,18 +123,26 @@ def parse_custom_memory(raw: str, unit: str) -> str | None:
 # also have a real image on Incus's default `images:` remote (verified
 # directly: Amazon Linux 2 and SLES are Wazuh-supported but have no free
 # Incus image, so they're excluded; openSUSE Leap 15.x was replaced by 16.x
-# on the image server).
+# on the image server, and 16.0 itself by 16.1 the same way -- a point
+# release of a still-maintained major, not a separate line worth keeping
+# both of, unlike e.g. Ubuntu 22.04 vs 24.04). Every alias below confirmed
+# directly via 'incus image info images:<alias>' before being added.
 OS_DISTROS: list[tuple[str, str, str]] = [
     ("Ubuntu 22.04", "images:ubuntu/22.04", "apt"),
     ("Ubuntu 24.04", "images:ubuntu/24.04", "apt"),
+    ("Ubuntu 26.04", "images:ubuntu/26.04", "apt"),
     ("Debian 12", "images:debian/12", "apt"),
+    ("Debian 13", "images:debian/13", "apt"),
+    ("Rocky Linux 10", "images:rockylinux/10", "dnf"),
     ("Rocky Linux 9", "images:rockylinux/9", "dnf"),
     ("Rocky Linux 8", "images:rockylinux/8", "dnf"),
+    ("AlmaLinux 10", "images:almalinux/10", "dnf"),
     ("AlmaLinux 9", "images:almalinux/9", "dnf"),
     ("AlmaLinux 8", "images:almalinux/8", "dnf"),
+    ("CentOS Stream 10", "images:centos/10-Stream", "dnf"),
     ("CentOS Stream 9", "images:centos/9-Stream", "dnf"),
     ("Amazon Linux 2023", "images:amazonlinux/2023", "dnf"),
-    ("openSUSE 16.0", "images:opensuse/16.0", "zypper"),
+    ("openSUSE 16.1", "images:opensuse/16.1", "zypper"),
 ]
 
 # Just enough to fetch/extract the installer tarball itself — the installer's
