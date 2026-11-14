@@ -1307,7 +1307,8 @@ class EnvironmentsScreen(Screen):
             for ext in external:
                 color = wazuh_status_color(ext["status"])
                 status_label = ext["status"].replace("_", " ").lower()
-                opts.add_option(Option(f"{ext['name']}   [{color}]{status_label}[/{color}]", disabled=True))
+                version_note = f"  [dim](v{ext['version']})[/dim]" if ext.get("version") else ""
+                opts.add_option(Option(f"{ext['name']}   [{color}]{status_label}[/{color}]{version_note}", disabled=True))
 
         for i in range(opts.option_count):
             if not opts.get_option_at_index(i).disabled:

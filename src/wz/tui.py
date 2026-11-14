@@ -578,7 +578,8 @@ class AgentsPanel(ClickableLines):
             for ext in external_by_env.get(env_name, []):
                 color = wazuh_status_color(ext["status"])
                 status_label = ext["status"].replace("_", " ").lower()
-                lines.append((f"  [{color}]●[/{color}] {ext['name']}  [dim]({status_label}, external)[/dim]", None))
+                version_note = f", v{ext['version']}" if ext.get("version") else ""
+                lines.append((f"  [{color}]●[/{color}] {ext['name']}  [dim]({status_label}{version_note}, external)[/dim]", None))
         self.update_lines(lines)
 
 

@@ -329,15 +329,36 @@ def list_external_agents(manager_name: str) -> list[dict]:
     laptop, whatever). Diffed against wz's own known agent spec names so
     they're never confused with agents wz can actually start/stop/destroy.
     Agent 000 (the manager reporting itself as its own first entry, always
-    present in both the CLI and API agent lists) is always excluded."""
+    present in both the CLI and API agent lists) is always excluded.
+    Each dict's 'version' is the plain number (e.g. '4.14.5') or None --
+    the 'Wazuh v' prefix both the CLI and API report it with is stripped
+    here once, rather than in every UI call site that displays it."""
     if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
         return []
     known_names = {p.stem for p in list_existing_agent_specs()}
 
     rc, _ = host_run(["incus", "exec", manager_name, "--", "test", "-x", "/var/ossec/bin/agent_control"])
     if rc == 0:
-        return _list_external_agents_cli(manager_name, known_names)
-    return _list_external_agents_via_api(manager_name, known_names)
+        external = _list_external_agents_cli(manager_name, known_names)
+    else:
+        external = _list_external_agents_via_api(manager_name, known_names)
+    for agent in external:
+        if agent.get("version"):
+            agent["version"] = agent["version"].removeprefix("Wazuh v").removeprefix("Wazuh ")
+    return external
+
+
+def _agent_version_cli(manager_name: str, agent_id: str) -> str | None:
+    """'-l' doesn't include version -- only the per-agent '-i' detail call
+    does. One extra incus exec per external agent, acceptable at the scale
+    this is ever used at (a handful of external agents, not hundreds)."""
+    rc, out = host_run(["incus", "exec", manager_name, "--", "/var/ossec/bin/agent_control", "-i", agent_id, "-j"])
+    if rc != 0:
+        return None
+    try:
+        return json.loads(out)["data"].get("version")
+    except (json.JSONDecodeError, KeyError):
+        return None
 
 
 def _list_external_agents_cli(manager_name: str, known_names: set[str]) -> list[dict]:
@@ -352,7 +373,7 @@ def _list_external_agents_cli(manager_name: str, known_names: set[str]) -> list[
         agent_id, name, status = m.groups()
         if agent_id == "000" or name in known_names:
             continue
-        external.append({"id": agent_id, "name": name, "status": status})
+        external.append({"id": agent_id, "name": name, "status": status, "version": _agent_version_cli(manager_name, agent_id)})
     return external
 
 
@@ -361,7 +382,7 @@ def _list_external_agents_via_api(manager_name: str, known_names: set[str]) -> l
     rc, out = host_run([
         "incus", "exec", manager_name, "--", "bash", "-c",
         _API_AUTH_PREFIX + 'curl -sk -H "Authorization: Bearer $TOKEN" '
-        '"https://127.0.0.1:55000/agents?select=id,name,status" --max-time 10',
+        '"https://127.0.0.1:55000/agents?select=id,name,status,version" --max-time 10',
     ])
     if rc != 0:
         return []
@@ -373,7 +394,7 @@ def _list_external_agents_via_api(manager_name: str, known_names: set[str]) -> l
     for item in items:
         if item.get("id") == "000" or item.get("name") in known_names:
             continue
-        external.append({"id": item.get("id"), "name": item.get("name"), "status": item.get("status")})
+        external.append({"id": item.get("id"), "name": item.get("name"), "status": item.get("status"), "version": item.get("version")})
     return external
 
 
