@@ -11,6 +11,7 @@ import yaml
 from rich.cells import cell_len
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.binding import BindingsMap
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
@@ -195,6 +196,21 @@ class RestartChoiceScreen(Screen[str | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+def rebuild_numbered_bindings(screen: Screen, actions: list[tuple[str, str]]) -> None:
+    """Rebinds digit keys 1..N to whatever's currently in `actions`, so a
+    detail screen's footer shows accurate numbered shortcuts for the
+    actions actually available right now -- not just enabled/disabled via
+    Textual's check_action, since what a given slot even means changes with
+    state (slot 0 is 'Start' when stopped, 'Check install status' when
+    running) -- a static per-slot label would be wrong half the time.
+    Rebuilt fresh from the class's own bindings each call (not mutated in
+    place) so stale entries from a previous state don't pile up."""
+    screen._bindings = screen._merged_bindings.copy() if screen._merged_bindings else BindingsMap()
+    for i, (label, _) in enumerate(actions):
+        screen._bindings.bind(str(i + 1), f"select({i})", label)
+    screen.refresh_bindings()
 
 
 def start_shell(screen: Screen, name: str) -> None:
@@ -1357,6 +1373,10 @@ class EnvironmentDetailScreen(Screen):
         for label, _ in self._actions:
             opts.add_option(label)
         opts.highlighted = 0
+        rebuild_numbered_bindings(self, self._actions)
+
+    def action_select(self, index: int) -> None:
+        self.run_action_for(self._actions[index][1])
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         _, action = self._actions[event.option_index]
@@ -1837,6 +1857,10 @@ class AgentDetailScreen(Screen):
         for label, _ in self._actions:
             opts.add_option(label)
         opts.highlighted = 0
+        rebuild_numbered_bindings(self, self._actions)
+
+    def action_select(self, index: int) -> None:
+        self.run_action_for(self._actions[index][1])
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         _, action = self._actions[event.option_index]
