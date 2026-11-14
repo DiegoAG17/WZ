@@ -168,9 +168,11 @@ class RestartChoiceScreen(Screen[str | None]):
     terminal sizes). Dismisses with 'manager'/'indexer'/'dashboard'/'all',
     or None on cancel/escape."""
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
     _CHOICES = [("Manager", "manager"), ("Indexer", "indexer"), ("Dashboard", "dashboard"), ("All", "all")]
+
+    BINDINGS = [("escape", "cancel", "Cancel")] + [
+        (str(i + 1), f"select({i})", label) for i, (label, _) in enumerate(_CHOICES)
+    ]
 
     def __init__(self, env_name: str) -> None:
         super().__init__()
@@ -187,6 +189,9 @@ class RestartChoiceScreen(Screen[str | None]):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(self._CHOICES[event.option_index][1])
+
+    def action_select(self, index: int) -> None:
+        self.dismiss(self._CHOICES[index][1])
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -1111,38 +1116,58 @@ class CreateEnvironmentScreen(Screen):
 
 
 class EnvironmentsMenuScreen(Screen):
-    BINDINGS = [("escape", "app.pop_screen", "Back")]
+    _ITEMS = ["Create environment", "Manage environments"]
+    BINDINGS = [("escape", "app.pop_screen", "Back")] + [
+        (str(i + 1), f"select({i})", label) for i, label in enumerate(_ITEMS)
+    ]
 
     def compose(self) -> ComposeResult:
         yield Header(icon="")
         yield Static("[bold]Environments[/bold]")
-        yield OptionList("Create environment", "Manage environments", id="env_menu")
+        yield OptionList(*self._ITEMS, id="env_menu")
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one("#env_menu", OptionList).highlighted = 0
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option_index == 0:
+        if event.option_index is not None:
+            self.run_menu_action(event.option_index)
+
+    def action_select(self, index: int) -> None:
+        self.run_menu_action(index)
+
+    def run_menu_action(self, index: int) -> None:
+        if index == 0:
             self.app.push_screen(CreateEnvironmentScreen())
         else:
             self.app.push_screen(EnvironmentsScreen(show_agents=False))
 
 
 class AgentsMenuScreen(Screen):
-    BINDINGS = [("escape", "app.pop_screen", "Back")]
+    _ITEMS = ["Add agent", "Manage agents"]
+    BINDINGS = [("escape", "app.pop_screen", "Back")] + [
+        (str(i + 1), f"select({i})", label) for i, label in enumerate(_ITEMS)
+    ]
 
     def compose(self) -> ComposeResult:
         yield Header(icon="")
         yield Static("[bold]Agents[/bold]")
-        yield OptionList("Add agent", "Manage agents", id="agents_menu")
+        yield OptionList(*self._ITEMS, id="agents_menu")
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one("#agents_menu", OptionList).highlighted = 0
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        if event.option_index == 0:
+        if event.option_index is not None:
+            self.run_menu_action(event.option_index)
+
+    def action_select(self, index: int) -> None:
+        self.run_menu_action(index)
+
+    def run_menu_action(self, index: int) -> None:
+        if index == 0:
             self.app.push_screen(AddAgentScreen())
         else:
             self.app.push_screen(EnvironmentsScreen(show_environments=False))
