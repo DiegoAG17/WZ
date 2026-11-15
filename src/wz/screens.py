@@ -386,11 +386,12 @@ class HealthcheckScreen(Screen):
 
     _FAMILY_TABS = ["apt", "dnf", "zypper", "pacman"]
 
-    CSS = """
-    #hc_family_tabs {
-        height: auto;
-    }
-    """
+    # No CSS override for #hc_family_tabs -- confirmed directly that Tabs'
+    # own built-in default (height: 2) is correct, and overriding it to
+    # 'auto' (the usual fix for this project's OTHER height-bug pattern,
+    # e.g. #daemon_grid/#services elsewhere) instead made it balloon to
+    # fill the whole remaining screen height, pushing #hc_fixes off-screen
+    # entirely. A real, distinct Tabs-specific quirk, not the same bug.
 
     def compose(self) -> ComposeResult:
         yield Header(icon="")
