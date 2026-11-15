@@ -393,24 +393,36 @@ class HealthcheckScreen(Screen):
     # fill the whole remaining screen height, pushing #hc_fixes off-screen
     # entirely. A real, distinct Tabs-specific quirk, not the same bug.
 
+    CSS = """
+    #hc_fixes_scroll {
+        height: 1fr;
+    }
+    #hc_fixes Button {
+        width: 1fr;
+        margin-bottom: 1;
+    }
+    """
+
     def compose(self) -> ComposeResult:
         yield Header(icon="")
         yield DataTable(id="hc_table")
         yield Tabs(*(Tab(fam, id=fam) for fam in self._FAMILY_TABS), id="hc_family_tabs")
-        yield Static(id="hc_fixes")
+        with VerticalScroll(id="hc_fixes_scroll"):
+            yield Vertical(id="hc_fixes")
         yield Footer()
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
         table = self.query_one(DataTable)
         table.add_columns("Check", "Status", "Detail")
         self._last_results: list = []
+        self._current_fixes: list[tuple[str, str]] = []
         self._current_family = detected_package_family() or "apt"
         tabs = self.query_one("#hc_family_tabs", Tabs)
         tabs.display = False
         tabs.active = self._current_family
-        self.refresh_checks()
+        await self.refresh_checks()
 
-    def refresh_checks(self) -> None:
+    async def refresh_checks(self) -> None:
         table = self.query_one(DataTable)
         table.clear()
         self._last_results = [c() for c in ALL_CHECKS]
@@ -421,31 +433,42 @@ class HealthcheckScreen(Screen):
         failing = [r for r in self._last_results if not r.ok and r.fix]
         has_family_variants = any(r.fix_by_family for r in failing)
         self.query_one("#hc_family_tabs", Tabs).display = has_family_variants
-        self._render_fixes()
+        await self._render_fixes()
 
         if failing:
             self.app.log_activity(f"Healthcheck: {len(failing)} failed")
         else:
             self.app.log_activity("Healthcheck: all ok")
 
-    def _render_fixes(self) -> None:
-        fixes_widget = self.query_one("#hc_fixes", Static)
+    async def _render_fixes(self) -> None:
+        container = self.query_one("#hc_fixes", Vertical)
+        await container.remove_children()
         failing = [r for r in self._last_results if not r.ok and r.fix]
+        self._current_fixes = []
         if not failing:
-            fixes_widget.update("[bold green]All checks passed.[/bold green]")
+            await container.mount(Static("[bold green]All checks passed.[/bold green]"))
             return
-        lines = ["[bold yellow]Suggested commands (run these yourself):[/bold yellow]"]
+        await container.mount(Static("[bold yellow]Suggested commands (run these yourself):[/bold yellow]"))
         for r in failing:
-            lines.append(f"[dim]# {r.name}[/dim]")
             command = r.fix_by_family.get(self._current_family, r.fix) if r.fix_by_family else r.fix
-            lines.append(command)
-        fixes_widget.update("\n".join(lines))
+            await container.mount(Static(f"[dim]# {r.name}[/dim]"))
+            await container.mount(Static(command))
+            await container.mount(Button(f"Copy: {r.name}", classes="hc_copy_button"))
+            self._current_fixes.append((r.name, command))
 
-    def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
+    async def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
         if event.tab is None or event.tabs.id != "hc_family_tabs":
             return
         self._current_family = event.tab.id
-        self._render_fixes()
+        await self._render_fixes()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if "hc_copy_button" not in event.button.classes:
+            return
+        index = list(self.query("#hc_fixes .hc_copy_button")).index(event.button)
+        name, command = self._current_fixes[index]
+        ok, message = show_command_in_new_terminal(name, command)
+        self.notify(message, severity="information" if ok else "error")
 
 
 # ---------------------------------------------------------------------------
@@ -620,14 +643,16 @@ HELP_SECTIONS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
         "UI manual", "Healthcheck",
         "Runs a set of host-readiness checks (Incus itself, storage, "
         "kernel tunables, firewalld/networking, Docker conflicts, DNS) and "
-        "shows pass/fail plus a suggested fix command for each failure. "
-        "**wz never runs a fix for you** — it only shows the command so you "
-        "can read it and run it yourself. The same checks run from the "
-        "terminal via `wz healthcheck`.\n\n"
+        "shows pass/fail plus a suggested fix command for each failure, each "
+        "with a **Copy** button that opens it in a new terminal tab ready to "
+        "select and paste. **wz never runs a fix for you** — it only shows "
+        "the command so you can read it and run it yourself. The same "
+        "checks run from the terminal via `wz healthcheck`.\n\n"
         "If Incus itself isn't installed, a row of tabs (apt/dnf/zypper/"
         "pacman) appears above the suggested commands — it defaults to "
         "whichever matches this host, but you can click through the others "
-        "to see the install command for a different distro family.",
+        "to see (and copy) the install command for a different distro "
+        "family.",
         [],
     ),
     (
