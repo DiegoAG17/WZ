@@ -16,6 +16,13 @@ class Check:
     ok: bool
     detail: str
     fix: str | None = None
+    # Only set for checks whose real fix genuinely differs by host package
+    # manager (so far just check_incus_installed) -- lets the Healthcheck
+    # screen offer a tab per family (apt/dnf/zypper/pacman) instead of only
+    # ever showing the one auto-detected for THIS host. 'fix' above stays
+    # the single auto-detected command, used as-is by the plain-terminal
+    # 'wz healthcheck' path, which has no concept of tabs.
+    fix_by_family: dict[str, str] | None = None
 
 
 def _run(cmd: list[str]) -> tuple[int, str]:
@@ -28,13 +35,133 @@ def _run(cmd: list[str]) -> tuple[int, str]:
         return 1, str(e)
 
 
+def _read_os_release() -> dict[str, str]:
+    """Parses /etc/os-release into a plain dict -- the standard, portable way
+    to identify the HOST's own distro. Not to be confused with OS_DISTROS in
+    provision.py, which is about the guest containers wz creates -- a
+    completely separate concern from what wz itself runs on."""
+    values: dict[str, str] = {}
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                line = line.strip()
+                if not line or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                values[key] = value.strip().strip('"')
+    except Exception:
+        pass
+    return values
+
+
+def _version_at_least(value: str, minimum: tuple[int, ...]) -> bool:
+    try:
+        parts = tuple(int(p) for p in value.split(".") if p.isdigit())
+    except ValueError:
+        return False
+    return parts >= minimum
+
+
+_INCUS_DOCS_URL = "https://linuxcontainers.org/incus/docs/main/installing/"
+
+# Named so both the per-family tab text below and the single auto-detected
+# Check.fix can reference the exact same command instead of one re-deriving
+# it from the other's formatted text.
+_INCUS_FEDORA_FIX = "sudo dnf install incus incus-tools"
+_INCUS_RHEL_EL9_FIX = (
+    "sudo dnf -y install epel-release && sudo dnf copr enable -y neelc/incus && "
+    "sudo dnf config-manager --enable crb && sudo dnf install -y incus incus-tools"
+    "  # community COPR repo, not official Incus/Rocky packaging"
+)
+_INCUS_RHEL_EL10_FIX = (
+    "sudo dnf -y install epel-release && "
+    "sudo wget -P /etc/yum.repos.d "
+    "https://copr.fedorainfracloud.org/coprs/neelc/incus/repo/rhel+epel-10/neelc-incus-rhel+epel-10.repo && "
+    "sudo dnf install -y incus incus-tools  # community COPR repo, not official Incus/Rocky packaging"
+)
+_INCUS_APT_NATIVE_FIX = "sudo apt install incus"
+_INCUS_ZYPPER_FIX = "sudo zypper install incus"
+_INCUS_PACMAN_FIX = "sudo pacman -S incus"
+
+# Every branch confirmed directly against the upstream docs (_INCUS_DOCS_URL),
+# not guessed -- a wrong package manager/command is worse than no suggestion
+# at all. Keyed by host package manager (apt/dnf/zypper/pacman) so the
+# Healthcheck screen can offer one as a tab per family, not just whichever
+# this one host happens to auto-detect as. Several families only have a
+# non-trivial, version-dependent answer (Debian/Ubuntu's native package only
+# exists from a specific release onward; RHEL-family distros have no
+# official package at all, not even in EPEL) -- the text spells both cases
+# out rather than picking one and hiding the other.
+INCUS_INSTALL_FIX_BY_FAMILY: dict[str, str] = {
+    "apt": (
+        f"Debian 13+ / Ubuntu 24.04+:\n  {_INCUS_APT_NATIVE_FIX}\n"
+        f"Older Debian/Ubuntu -- no native package, see the Zabbly repo instructions:\n  {_INCUS_DOCS_URL}"
+    ),
+    "dnf": (
+        f"Fedora:\n  {_INCUS_FEDORA_FIX}\n"
+        "RHEL-family (Rocky/AlmaLinux/CentOS Stream) -- no official package at all, "
+        "via the community 'neelc/incus' COPR repo (EL9/pre-EL10 form shown; "
+        f"EL10 uses a direct .repo download instead, see the docs):\n  {_INCUS_RHEL_EL9_FIX}"
+    ),
+    "zypper": _INCUS_ZYPPER_FIX,
+    "pacman": _INCUS_PACMAN_FIX,
+}
+
+
+def detected_package_family() -> str:
+    """Which of INCUS_INSTALL_FIX_BY_FAMILY's keys matches THIS host, for
+    defaulting the Healthcheck screen's tab selection -- empty string if
+    unrecognized (no family in particular is right, so no tab is favored)."""
+    os_release = _read_os_release()
+    os_id = os_release.get("ID", "")
+    id_like = os_release.get("ID_LIKE", "").split()
+    if os_id in ("fedora", "rocky", "almalinux", "centos") or "rhel" in id_like:
+        return "dnf"
+    if os_id in ("debian", "ubuntu"):
+        return "apt"
+    if os_id.startswith("opensuse"):
+        return "zypper"
+    if os_id == "arch":
+        return "pacman"
+    return ""
+
+
+def _incus_install_fix_command() -> str:
+    """The single best-guess command for THIS host specifically -- used as
+    Check.fix (the plain-terminal 'wz healthcheck' path has no concept of
+    tabs, so it only ever gets the one auto-detected answer)."""
+    os_release = _read_os_release()
+    os_id = os_release.get("ID", "")
+    id_like = os_release.get("ID_LIKE", "").split()
+    version_id = os_release.get("VERSION_ID", "")
+
+    if os_id == "fedora":
+        return _INCUS_FEDORA_FIX
+    if os_id.startswith("opensuse"):
+        return _INCUS_ZYPPER_FIX
+    if os_id == "arch":
+        return _INCUS_PACMAN_FIX
+    if os_id == "debian":
+        if _version_at_least(version_id, (13,)):
+            return _INCUS_APT_NATIVE_FIX
+        return f"Debian {version_id or '< 13'} has no native Incus package -- see {_INCUS_DOCS_URL} (Zabbly repo)"
+    if os_id == "ubuntu":
+        if _version_at_least(version_id, (24, 4)):
+            return _INCUS_APT_NATIVE_FIX
+        return f"Ubuntu {version_id or '< 24.04'} has no native Incus package -- see {_INCUS_DOCS_URL} (Zabbly repo)"
+    if os_id in ("rocky", "almalinux", "centos") or "rhel" in id_like:
+        return _INCUS_RHEL_EL10_FIX if _version_at_least(version_id, (10,)) else _INCUS_RHEL_EL9_FIX
+    return f"See {_INCUS_DOCS_URL} for your distro's install instructions"
+
+
 def check_incus_installed() -> Check:
     path = shutil.which("incus")
     if path:
         return Check("incus binary", True, path)
     return Check(
         "incus binary", False, "not found",
-        fix="sudo dnf install incus incus-tools",
+        fix=_incus_install_fix_command(),
+        fix_by_family=INCUS_INSTALL_FIX_BY_FAMILY,
     )
 
 

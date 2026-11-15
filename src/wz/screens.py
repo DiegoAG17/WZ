@@ -29,6 +29,8 @@ from textual.widgets import (
     RadioSet,
     RichLog,
     Static,
+    Tab,
+    Tabs,
 )
 from textual.widgets.option_list import Option
 
@@ -56,7 +58,7 @@ from wz.environments import (
     set_primary_environment,
     usable_ip_range_hint,
 )
-from wz.healthcheck import ALL_CHECKS
+from wz.healthcheck import ALL_CHECKS, detected_package_family
 from wz.provision import (
     SERVER_MEMORY_TIERS,
     agent_memory_tiers,
@@ -375,39 +377,74 @@ class LogScreen(Screen):
 
 
 class HealthcheckScreen(Screen):
+    """Some fixes (so far just 'incus binary not found') genuinely differ by
+    host package manager -- a tab per family (apt/dnf/zypper/pacman) lets
+    you check what the command looks like on a distro other than whatever
+    this host auto-detects as, instead of only ever seeing the one guess."""
+
     BINDINGS = [("escape", "app.pop_screen", "Back")]
+
+    _FAMILY_TABS = ["apt", "dnf", "zypper", "pacman"]
+
+    CSS = """
+    #hc_family_tabs {
+        height: auto;
+    }
+    """
 
     def compose(self) -> ComposeResult:
         yield Header(icon="")
         yield DataTable(id="hc_table")
+        yield Tabs(*(Tab(fam, id=fam) for fam in self._FAMILY_TABS), id="hc_family_tabs")
         yield Static(id="hc_fixes")
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
         table.add_columns("Check", "Status", "Detail")
+        self._last_results: list = []
+        self._current_family = detected_package_family() or "apt"
+        tabs = self.query_one("#hc_family_tabs", Tabs)
+        tabs.display = False
+        tabs.active = self._current_family
         self.refresh_checks()
 
     def refresh_checks(self) -> None:
         table = self.query_one(DataTable)
         table.clear()
-        results = [c() for c in ALL_CHECKS]
-        for r in results:
+        self._last_results = [c() for c in ALL_CHECKS]
+        for r in self._last_results:
             status = "[green]ok[/green]" if r.ok else "[red]fail[/red]"
             table.add_row(r.name, status, r.detail)
 
-        fixes = [r for r in results if not r.ok and r.fix]
-        fixes_widget = self.query_one("#hc_fixes", Static)
-        if fixes:
-            lines = ["[bold yellow]Suggested commands (run these yourself):[/bold yellow]"]
-            for r in fixes:
-                lines.append(f"[dim]# {r.name}[/dim]")
-                lines.append(r.fix)
-            fixes_widget.update("\n".join(lines))
-            self.app.log_activity(f"Healthcheck: {len(fixes)} failed")
+        failing = [r for r in self._last_results if not r.ok and r.fix]
+        has_family_variants = any(r.fix_by_family for r in failing)
+        self.query_one("#hc_family_tabs", Tabs).display = has_family_variants
+        self._render_fixes()
+
+        if failing:
+            self.app.log_activity(f"Healthcheck: {len(failing)} failed")
         else:
-            fixes_widget.update("[bold green]All checks passed.[/bold green]")
             self.app.log_activity("Healthcheck: all ok")
+
+    def _render_fixes(self) -> None:
+        fixes_widget = self.query_one("#hc_fixes", Static)
+        failing = [r for r in self._last_results if not r.ok and r.fix]
+        if not failing:
+            fixes_widget.update("[bold green]All checks passed.[/bold green]")
+            return
+        lines = ["[bold yellow]Suggested commands (run these yourself):[/bold yellow]"]
+        for r in failing:
+            lines.append(f"[dim]# {r.name}[/dim]")
+            command = r.fix_by_family.get(self._current_family, r.fix) if r.fix_by_family else r.fix
+            lines.append(command)
+        fixes_widget.update("\n".join(lines))
+
+    def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
+        if event.tab is None or event.tabs.id != "hc_family_tabs":
+            return
+        self._current_family = event.tab.id
+        self._render_fixes()
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +622,11 @@ HELP_SECTIONS: list[tuple[str, str, str, list[tuple[str, str]]]] = [
         "shows pass/fail plus a suggested fix command for each failure. "
         "**wz never runs a fix for you** — it only shows the command so you "
         "can read it and run it yourself. The same checks run from the "
-        "terminal via `wz healthcheck`.",
+        "terminal via `wz healthcheck`.\n\n"
+        "If Incus itself isn't installed, a row of tabs (apt/dnf/zypper/"
+        "pacman) appears above the suggested commands — it defaults to "
+        "whichever matches this host, but you can click through the others "
+        "to see the install command for a different distro family.",
         [],
     ),
     (
