@@ -53,9 +53,26 @@ AGENT_DISTROS = OS_DISTROS
 # and re-reads it later, but the procfs write is what actually takes effect
 # immediately within this same boot, with zero dependency on any package
 # being present on the base image.
+#
+# Real gap found 2026-11-16 (Diego: an Ubuntu agent never showed Active):
+# 'all'/'default' alone don't actually touch eth0 once eth0 already exists.
+# 'conf.default.X' is only the TEMPLATE copied into a NEW interface's own
+# entry at the moment it's created -- Incus brings eth0 up before this
+# script ever runs, so eth0 had already inherited the ORIGINAL (enabled)
+# value and kept it, regardless of 'all'/'default' being flipped to 1
+# afterward. Confirmed directly on a real stuck agent: conf/all and
+# conf/default both read 1, conf/eth0 still read 0, eth0 still had a live
+# global IPv6 address, and wazuh-agentd was using exactly that address
+# ('Transport endpoint is not connected' -- IPv6 routing refused even
+# though the address itself was still assigned). Writing 1 directly to
+# eth0's own entry dropped the address immediately and the agent went
+# Active within seconds, no other change needed. The wildcard loop below
+# covers whatever interface(s) actually exist at the moment this script
+# runs, not just a hardcoded 'eth0'.
 _DISABLE_IPV6 = """echo "== disabling IPv6 (Incus's bridge is dual-stack; Wazuh's manager binds IPv4-only) =="
 echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true
 echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true
+for i in /proc/sys/net/ipv6/conf/*/disable_ipv6; do echo 1 > "$i" 2>/dev/null || true; done
 mkdir -p /etc/sysctl.d
 cat > /etc/sysctl.d/99-wz-disable-ipv6.conf <<'SYSCTL_EOF'
 net.ipv6.conf.all.disable_ipv6 = 1
