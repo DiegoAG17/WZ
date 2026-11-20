@@ -618,17 +618,19 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
     if not launch_container(console, image, name, memory_limit=memory_limit):
         return False
 
-    # Enroll against the environment's Incus DNS name, not its raw IP — Incus's
-    # own bridge dnsmasq always answers with that container's *current* address,
-    # so if 'environment' is ever switched to DHCP (or just gets a new lease),
-    # the agent keeps reconnecting instead of going stale against a dead IP.
-    manager_address = f"{environment}.incus"
+    # Use the manager's IPv4 address directly — bypasses DNS entirely at agent
+    # startup, so wazuh-agentd never has a chance to resolve the .incus name
+    # to the IPv6 address Incus's dual-stack bridge also hands out. The
+    # _DISABLE_IPV6 sysctl block reduces the risk but isn't 100% reliable
+    # (wildcard write timing, distro differences) — a hardcoded IPv4 is the
+    # only way to guarantee wazuh-agentd never touches IPv6.
+    manager_address = manager_ip
     registration_password = fetch_registration_password(environment)
     script = render_agent_script(pkg_family, version, manager_address, registration_password, groups)
     group_note = f", group(s): {groups}" if groups else ""
     return push_and_run_script(
         console, name, script,
-        f"Installing wazuh-agent {version}, enrolling against '{environment}' ({manager_address}){group_note}. "
+        f"Installing wazuh-agent {version}, enrolling against '{environment}' ({manager_ip}){group_note}. "
         f"Check progress from 'Manage existing environments' → '{name}' → 'Check install status'.",
     )
 
@@ -648,7 +650,7 @@ def retry_agent_provisioning(console: Console, spec: dict) -> bool:
         if not ok:
             console.print(f"[red]Couldn't prepare group(s) '{groups}' on '{environment}': {note}[/red]")
             return False
-    manager_address = f"{environment}.incus"
+    manager_address = manager_ip  # IPv4 directly — same reason as start_agent_provisioning
     registration_password = fetch_registration_password(environment)
     script = render_agent_script(spec["pkg_family"], spec["version"], manager_address, registration_password, groups)
     console.print(f"\n[bold]Retrying install on '{name}'...[/bold]")
