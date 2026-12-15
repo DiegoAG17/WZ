@@ -89,7 +89,7 @@ apt-get update -q || { echo WZ_FAILED:apt-update; exit 1; }
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl gnupg apt-transport-https || { echo WZ_FAILED:apt-deps; exit 1; }
 curl -s https://packages.wazuh.com/key/GPG-KEY-WAZUH | gpg --no-default-keyring --keyring gnupg-ring:/usr/share/keyrings/wazuh.gpg --import || { echo WZ_FAILED:gpg; exit 1; }
 chmod 644 /usr/share/keyrings/wazuh.gpg
-echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] https://packages.wazuh.com/4.x/apt/ stable main" > /etc/apt/sources.list.d/wazuh.list
+echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] __APT_REPO_URL__ stable main" > /etc/apt/sources.list.d/wazuh.list
 apt-get update -q || { echo WZ_FAILED:apt-update2; exit 1; }
 
 echo "== installing wazuh-agent __TAG__ =="
@@ -116,7 +116,7 @@ gpgcheck=1
 gpgkey=https://packages.wazuh.com/key/GPG-KEY-WAZUH
 enabled=1
 name=EL-$releasever - Wazuh
-baseurl=https://packages.wazuh.com/4.x/yum/
+baseurl=__YUM_REPO_URL__
 protect=1
 EOF
 
@@ -149,7 +149,7 @@ gpgcheck=1
 gpgkey=https://packages.wazuh.com/key/GPG-KEY-WAZUH
 enabled=1
 name=Wazuh repository
-baseurl=https://packages.wazuh.com/4.x/yum/
+baseurl=__YUM_REPO_URL__
 autorefresh=1
 EOF
 
@@ -190,11 +190,31 @@ def agent_version_allowed(agent_version: str, manager_version: str) -> bool:
 # physical repos -- yum is shared between dnf and zypper (both scripts above
 # use the identical baseurl), so there are really only two package indexes
 # to check, not three.
-_APT_PACKAGES_URL = "https://packages.wazuh.com/4.x/apt/dists/stable/main/binary-amd64/Packages"
-_YUM_REPOMD_URL = "https://packages.wazuh.com/4.x/yum/repodata/repomd.xml"
+# 5.x lives under /production/5.x/ (confirmed directly from
+# documentation.wazuh.com/current/installation-guide/packages-list.html).
+_APT_REPO_URL_BY_MAJOR = {
+    "4": "https://packages.wazuh.com/4.x/apt/",
+    "5": "https://packages.wazuh.com/production/5.x/apt/",
+}
+_YUM_REPO_URL_BY_MAJOR = {
+    "4": "https://packages.wazuh.com/4.x/yum/",
+    "5": "https://packages.wazuh.com/production/5.x/yum/",
+}
+_APT_PACKAGES_URL_BY_MAJOR = {
+    "4": "https://packages.wazuh.com/4.x/apt/dists/stable/main/binary-amd64/Packages",
+    "5": "https://packages.wazuh.com/production/5.x/apt/dists/stable/main/binary-amd64/Packages",
+}
+_YUM_REPOMD_URL_BY_MAJOR = {
+    "4": "https://packages.wazuh.com/4.x/yum/repodata/repomd.xml",
+    "5": "https://packages.wazuh.com/production/5.x/yum/repodata/repomd.xml",
+}
+_YUM_BASE_URL_BY_MAJOR = {
+    "4": "https://packages.wazuh.com/4.x/yum/",
+    "5": "https://packages.wazuh.com/production/5.x/yum/",
+}
 
 
-def fetch_available_agent_versions(pkg_family: str) -> set[str]:
+def fetch_available_agent_versions(pkg_family: str, major: str = "4") -> set[str]:
     """Real, currently-published wazuh-agent versions for this package
     family, read directly from Wazuh's own repo metadata.
 
@@ -208,7 +228,8 @@ def fetch_available_agent_versions(pkg_family: str) -> set[str]:
     package for 5.0.0-rc2 anywhere yet, which is exactly what produced
     'Package wazuh-agent is not available' deep in a background install."""
     if pkg_family == "apt":
-        text = urllib.request.urlopen(_APT_PACKAGES_URL, timeout=15).read().decode(errors="replace")
+        url = _APT_PACKAGES_URL_BY_MAJOR.get(major, _APT_PACKAGES_URL_BY_MAJOR["4"])
+        text = urllib.request.urlopen(url, timeout=15).read().decode(errors="replace")
         versions = set()
         current_package = None
         for line in text.splitlines():
@@ -219,11 +240,13 @@ def fetch_available_agent_versions(pkg_family: str) -> set[str]:
         return versions
 
     # dnf and zypper: parse the yum repo's primary.xml.gz package metadata.
-    repomd = urllib.request.urlopen(_YUM_REPOMD_URL, timeout=15).read().decode()
+    repomd_url = _YUM_REPOMD_URL_BY_MAJOR.get(major, _YUM_REPOMD_URL_BY_MAJOR["4"])
+    repomd = urllib.request.urlopen(repomd_url, timeout=15).read().decode()
     m = re.search(r'<data type="primary">.*?<location href="([^"]+)"', repomd, re.S)
     if not m:
         return set()
-    primary_url = f"https://packages.wazuh.com/4.x/yum/{m.group(1)}"
+    yum_base = _YUM_BASE_URL_BY_MAJOR.get(major, _YUM_BASE_URL_BY_MAJOR["4"])
+    primary_url = f"{yum_base}{m.group(1)}"
     raw = urllib.request.urlopen(primary_url, timeout=30).read()
     root = ET.fromstring(gzip.decompress(raw).decode())
     ns = {"c": "http://linux.duke.edu/metadata/common"}
@@ -564,10 +587,13 @@ def render_agent_script(
     pkg_family: str, version: str, manager_ip: str,
     registration_password: str | None = None, groups: str | None = None,
 ) -> str:
+    major = version.split(".")[0]
     script = SCRIPT_BY_FAMILY[pkg_family]
     script = script.replace("__DISABLE_IPV6__", _DISABLE_IPV6)
     script = script.replace("__TAG__", version)
     script = script.replace("__MANAGER_IP__", manager_ip)
+    script = script.replace("__APT_REPO_URL__", _APT_REPO_URL_BY_MAJOR.get(major, _APT_REPO_URL_BY_MAJOR["4"]))
+    script = script.replace("__YUM_REPO_URL__", _YUM_REPO_URL_BY_MAJOR.get(major, _YUM_REPO_URL_BY_MAJOR["4"]))
     password_env = f"WAZUH_REGISTRATION_PASSWORD='{registration_password}' " if registration_password else ""
     script = script.replace("__REGISTRATION_PASSWORD_ENV__", password_env)
     if groups:
@@ -777,7 +803,7 @@ def create_agent_wizard(console: Console) -> Path | None:
 
     console.print("\n[dim]Checking available agent package versions...[/dim]")
     try:
-        available = fetch_available_agent_versions(pkg_family)
+        available = fetch_available_agent_versions(pkg_family, major=version.split(".")[0])
     except Exception as e:
         console.print(f"[red]Couldn't check available agent package versions ({e}) — try again.[/red]")
         return None

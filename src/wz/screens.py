@@ -2358,7 +2358,7 @@ class AddAgentScreen(Screen):
             # wazuh-agent package in apt or yum at all, which otherwise fails
             # loudly but late, deep inside a background install script.
             try:
-                available = fetch_available_agent_versions(pkg_family)
+                available = fetch_available_agent_versions(pkg_family, major=version.split(".")[0])
             except Exception as e:
                 return ("check_failed", str(e))
             if version not in available:
@@ -2510,7 +2510,7 @@ class AgentDetailScreen(Screen):
                 # same way again, so check before burning another install
                 # attempt instead of just re-running it blind.
                 try:
-                    available = fetch_available_agent_versions(self.spec["pkg_family"])
+                    available = fetch_available_agent_versions(self.spec["pkg_family"], major=self.spec["version"].split(".")[0])
                 except Exception as e:
                     return ("check_failed", str(e))
                 if self.spec["version"] not in available:
