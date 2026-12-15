@@ -93,7 +93,7 @@ echo "deb [signed-by=/usr/share/keyrings/wazuh.gpg] __APT_REPO_URL__ stable main
 apt-get update -q || { echo WZ_FAILED:apt-update2; exit 1; }
 
 echo "== installing wazuh-agent __TAG__ =="
-WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__DEBIAN_FRONTEND=noninteractive apt-get install -y -q wazuh-agent=__TAG__-* || { echo WZ_FAILED:install; exit 1; }
+__ENROLLMENT_ENV__DEBIAN_FRONTEND=noninteractive apt-get install -y -q wazuh-agent=__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
 __GROUP_CONFIG__
 echo "== starting the agent =="
@@ -126,7 +126,7 @@ echo "== installing wazuh-agent __TAG__ =="
 # the full 45s systemd timeout instead of completing in ~8s) -- harmless to
 # always include even on distros that already ship it (Rocky/Alma/CentOS
 # Stream all do, confirmed directly), dnf just no-ops on an already-satisfied package.
-WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__dnf install -y procps-ng wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
+__ENROLLMENT_ENV__dnf install -y procps-ng wazuh-agent-__TAG__-* || { echo WZ_FAILED:install; exit 1; }
 
 __GROUP_CONFIG__
 echo "== starting the agent =="
@@ -159,7 +159,7 @@ echo "== installing wazuh-agent __TAG__ =="
 # (without the package release suffix) is the correct zypper syntax and
 # resolves to the matching release on its own (verified: 'wazuh-agent=4.14.10'
 # correctly installed 4.14.10-1).
-WAZUH_MANAGER=__MANAGER_IP__ __REGISTRATION_PASSWORD_ENV__zypper --non-interactive --gpg-auto-import-keys install wazuh-agent=__TAG__ || { echo WZ_FAILED:install; exit 1; }
+__ENROLLMENT_ENV__zypper --non-interactive --gpg-auto-import-keys install wazuh-agent=__TAG__ || { echo WZ_FAILED:install; exit 1; }
 
 __GROUP_CONFIG__
 echo "== starting the agent =="
@@ -278,26 +278,51 @@ def agent_version_unavailable_message(pkg_family: str, version: str, available: 
     )
 
 
-# Wazuh 5.x's wazuh-authd requires a registration password by default
-# (confirmed directly: a 4.14.10 agent got 'ERROR: Invalid password. Unable
-# to add agent' against a real Wazuh5 manager until WAZUH_REGISTRATION_PASSWORD
-# was supplied) -- the opposite of 4.x's default (<use_password>no</use_password>,
-# confirmed on a real 4.x manager). The password itself is auto-generated at
-# install time and stored on the manager, same pattern as the admin
-# dashboard password -- just at a different path per major version.
+# 4.x enrollment: WAZUH_MANAGER + optional WAZUH_REGISTRATION_PASSWORD.
+# The password is auto-generated at install time and stored on the manager.
 _AUTHD_PASS_PATHS = ["/etc/wazuh-manager/authd.pass", "/var/ossec/etc/authd.pass"]
 
 
 def fetch_registration_password(manager_name: str) -> str | None:
-    """The manager's own authd enrollment password, if it has one configured.
-    Returns None if the manager doesn't require one (e.g. a 4.x manager with
-    its default <use_password>no</use_password>) or isn't running."""
+    """4.x managers only: returns the authd enrollment password if configured.
+    Returns None if the manager doesn't require one or isn't running."""
     if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
         return None
     for path in _AUTHD_PASS_PATHS:
         rc, out = host_run(["incus", "exec", manager_name, "--", "cat", path])
         if rc == 0 and out.strip():
             return out.strip()
+    return None
+
+
+def fetch_enrollment_token(manager_name: str, manager_ip: str) -> str | None:
+    """5.x managers only: mint a one-time enrollment token via
+    wazuh-manager-authd --create-enrollment-token. The token encodes the
+    manager address so WAZUH_MANAGER is not needed at install time.
+    --embed-ca bundles the manager's CA so the agent can verify TLS on its
+    own without a manual CA distribution step (confirmed: without it, the
+    agent logs 'ERROR: Enrollment request was rejected: unable to verify CA'
+    at startup). --max-uses 1 limits the token to a single enrollment --
+    retry_agent_provisioning mints a fresh one on each retry."""
+    if not container_exists(manager_name) or container_state(manager_name) != "RUNNING":
+        return None
+    rc, out = host_run([
+        "incus", "exec", manager_name, "--",
+        "/var/wazuh-manager/bin/wazuh-manager-authd",
+        "--create-enrollment-token",
+        "--address", manager_ip,
+        "--max-uses", "1",
+        "--ttl", "1h",
+        "--embed-ca",
+    ])
+    if rc != 0:
+        return None
+    # Output is several metadata lines (id:, endpoint:, expires:, WARNING:)
+    # followed by the actual base64 token on the last line.
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if line and not line.startswith(("id:", "endpoint:", "expires:", "credential:", "WARNING:")):
+            return line
     return None
 
 
@@ -585,17 +610,24 @@ GROUP_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 def render_agent_script(
     pkg_family: str, version: str, manager_ip: str,
-    registration_password: str | None = None, groups: str | None = None,
+    registration_password: str | None = None,
+    enrollment_token: str | None = None,
+    groups: str | None = None,
 ) -> str:
     major = version.split(".")[0]
     script = SCRIPT_BY_FAMILY[pkg_family]
     script = script.replace("__DISABLE_IPV6__", _DISABLE_IPV6)
     script = script.replace("__TAG__", version)
-    script = script.replace("__MANAGER_IP__", manager_ip)
     script = script.replace("__APT_REPO_URL__", _APT_REPO_URL_BY_MAJOR.get(major, _APT_REPO_URL_BY_MAJOR["4"]))
     script = script.replace("__YUM_REPO_URL__", _YUM_REPO_URL_BY_MAJOR.get(major, _YUM_REPO_URL_BY_MAJOR["4"]))
-    password_env = f"WAZUH_REGISTRATION_PASSWORD='{registration_password}' " if registration_password else ""
-    script = script.replace("__REGISTRATION_PASSWORD_ENV__", password_env)
+    if major == "5" and enrollment_token:
+        # 5.x: token encodes the manager address — WAZUH_MANAGER is gone.
+        enrollment_env = f"WAZUH_ENROLLMENT_TOKEN='{enrollment_token}' "
+    else:
+        # 4.x: manager IP + optional registration password.
+        password_env = f"WAZUH_REGISTRATION_PASSWORD='{registration_password}' " if registration_password else ""
+        enrollment_env = f"WAZUH_MANAGER={manager_ip} {password_env}"
+    script = script.replace("__ENROLLMENT_ENV__", enrollment_env)
     if groups:
         # <enrollment> has to live INSIDE <client>...</client>, not as a
         # sibling -- confirmed directly: wazuh-agentd rejects it as 'Invalid
@@ -650,9 +682,16 @@ def start_agent_provisioning(console: Console, spec: dict) -> bool:
     # _DISABLE_IPV6 sysctl block reduces the risk but isn't 100% reliable
     # (wildcard write timing, distro differences) — a hardcoded IPv4 is the
     # only way to guarantee wazuh-agentd never touches IPv6.
-    manager_address = manager_ip
-    registration_password = fetch_registration_password(environment)
-    script = render_agent_script(pkg_family, version, manager_address, registration_password, groups)
+    major = version.split(".")[0]
+    if major == "5":
+        enrollment_token = fetch_enrollment_token(environment, manager_ip)
+        if not enrollment_token:
+            console.print(f"[red]Couldn't mint an enrollment token from '{environment}' — is wazuh-manager-authd running?[/red]")
+            return False
+        script = render_agent_script(pkg_family, version, manager_ip, enrollment_token=enrollment_token, groups=groups)
+    else:
+        registration_password = fetch_registration_password(environment)
+        script = render_agent_script(pkg_family, version, manager_ip, registration_password=registration_password, groups=groups)
     group_note = f", group(s): {groups}" if groups else ""
     return push_and_run_script(
         console, name, script,
@@ -676,9 +715,16 @@ def retry_agent_provisioning(console: Console, spec: dict) -> bool:
         if not ok:
             console.print(f"[red]Couldn't prepare group(s) '{groups}' on '{environment}': {note}[/red]")
             return False
-    manager_address = manager_ip  # IPv4 directly — same reason as start_agent_provisioning
-    registration_password = fetch_registration_password(environment)
-    script = render_agent_script(spec["pkg_family"], spec["version"], manager_address, registration_password, groups)
+    major = spec["version"].split(".")[0]
+    if major == "5":
+        enrollment_token = fetch_enrollment_token(environment, manager_ip)
+        if not enrollment_token:
+            console.print(f"[red]Couldn't mint an enrollment token from '{environment}'.[/red]")
+            return False
+        script = render_agent_script(spec["pkg_family"], spec["version"], manager_ip, enrollment_token=enrollment_token, groups=groups)
+    else:
+        registration_password = fetch_registration_password(environment)
+        script = render_agent_script(spec["pkg_family"], spec["version"], manager_ip, registration_password=registration_password, groups=groups)
     console.print(f"\n[bold]Retrying install on '{name}'...[/bold]")
     return push_and_run_script(
         console, name, script, f"Re-installing wazuh-agent {spec['version']} on '{name}'.",
